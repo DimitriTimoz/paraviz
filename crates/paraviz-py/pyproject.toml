@@ -19,3 +19,9 @@ classifiers = [
 [tool.maturin]
 python-source = "python"
 module-name = "paraviz._paraviz"
+include = [
+  { path = "python/paraview/**/*", format = "wheel" },
+  { path = "python/vtk/**/*", format = "wheel" },
+  { path = "python/vtkmodules/**/*", format = "wheel" },
+]
+exclude = ["**/__pycache__/**", "**/*.pyc"]
