@@ -362,7 +362,7 @@ fn string_arguments_accept_str_string_and_ref() {
 
     // from_name / from_slug / load_state_json accept String too
     assert!(paraviz::io::DatasetReader::from_name(String::from("STL")).is_some());
-    assert!(paraviz::demos::DemoPreset::from_slug(&String::from("wavelet")).is_some());
+    assert!(paraviz::demos::DemoPreset::from_slug(String::from("wavelet")).is_some());
     let json = pv.save_state_json().unwrap();
     let _ = ParaViz::load_state_json(json.clone()).unwrap();
 

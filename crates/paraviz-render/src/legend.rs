@@ -136,7 +136,11 @@ fn draw_scalar_bar_rgba(
     }
 
     let font_scale = cfg.font_scale.clamp(0.5, 4.0).round().max(1.0) as i32;
-    let ref_scale = (height as f32 / 720.0).clamp(0.55, 2.5);
+    // Scale with the *smaller* relative dimension so the card never dominates
+    // a narrow (but tall) pane.
+    let ref_scale = (height as f32 / 720.0)
+        .min(width as f32 / 640.0)
+        .clamp(0.55, 2.5);
     let default_size = ScalarBarConfig::default().size;
     let logical_size = if cfg.horizontal && cfg.size == default_size {
         [240.0, 80.0]
@@ -144,14 +148,16 @@ fn draw_scalar_bar_rgba(
         cfg.size
     };
 
+    // The card may never be wider than half the viewport (nor overflow it).
+    let max_box_w = ((w as f32 * 0.5) as i32).min(w - 16).max(56);
     let (box_w, box_h) = if cfg.horizontal {
         let bw = (logical_size[0].clamp(120.0, 960.0) * ref_scale).round() as i32;
         let bh = (logical_size[1].clamp(58.0, 480.0) * ref_scale).round() as i32;
-        (bw.min(w - 16).max(96), bh.min(h - 16).max(56))
+        (bw.min(max_box_w).max(56), bh.min(h - 16).max(56))
     } else {
         let bw = (logical_size[0].clamp(100.0, 640.0) * ref_scale).round() as i32;
         let bh = (logical_size[1].clamp(96.0, 960.0) * ref_scale).round() as i32;
-        (bw.min(w - 16).max(88), bh.min(h - 16).max(72))
+        (bw.min(max_box_w).max(56), bh.min(h - 16).max(72))
     };
 
     let pad = 12i32.min((w - box_w) / 2).min((h - box_h) / 2).max(0);

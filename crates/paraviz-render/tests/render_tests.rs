@@ -899,3 +899,41 @@ fn viewport_overlays_scalar_bar_time_and_annotations() {
     assert!((default_settings.scalar_bar.font_scale - 1.0).abs() < 1e-6);
     assert!(!default_settings.scalar_bar.horizontal);
 }
+
+#[test]
+fn scalar_bar_never_exceeds_half_viewport_width_in_narrow_panes() {
+    // Regression: in a narrow-but-tall pane the card used to scale with height
+    // only and could cover more than half the width.
+    let dataset = Arc::new(make_box_polydata());
+    let mut scene = RenderScene::new();
+    scene.settings.show_axes_gizmo = false;
+    let mut actor = SceneActor::new(401, "box", dataset);
+    actor.style.color_by = ColorBy::PointScalar {
+        array: "elevation".into(),
+        component: None,
+    };
+    actor.style.colormap = ColorMap::from_preset(ColorMapPreset::Plasma);
+    scene.add_actor(actor);
+    scene.settings.show_scalar_bar = true;
+    scene.settings.scalar_bar = ScalarBarConfig::default(); // vertical, bottom-right
+
+    let (w, h) = (300u32, 640u32);
+    let mut canvas = vec![0u8; (w * h * 4) as usize];
+    composite_viewport_overlays(&scene, &mut canvas, w, h);
+
+    // find leftmost non-transparent pixel in the bottom half (where the card is)
+    let mut min_x = w;
+    for y in (h / 2)..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if canvas[i + 3] > 0 {
+                min_x = min_x.min(x);
+            }
+        }
+    }
+    assert!(min_x != w, "scalar bar should be drawn");
+    assert!(
+        min_x as f32 >= w as f32 * 0.5,
+        "scalar bar card too wide in narrow pane: left edge at x={min_x} of w={w}"
+    );
+}
