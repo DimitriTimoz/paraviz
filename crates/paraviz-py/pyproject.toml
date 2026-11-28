@@ -1,10 +1,11 @@
 [build-system]
 requires = ["maturin>=1.7,<2.0"]
-build-backend = "maturin"
+build-backend = "_pep517_backend"
+backend-path = ["."]
 
 [project]
 name = "paraviz"
-version = "0.2.7"
+version = "0.2.8"
 description = "ParaViz — ParaView rewritten in Rust + WebGPU. Includes a paraview.simple-compatible Python API (import paraview.simple)."
 requires-python = ">=3.9"
 license = { text = "MIT OR Apache-2.0" }
