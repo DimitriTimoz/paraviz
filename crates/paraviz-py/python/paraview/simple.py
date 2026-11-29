@@ -31,8 +31,13 @@ from ._dataset import DataObject
 _session = None
 _proxies = {}  # node_id -> proxy object
 _views = []
+_layouts = []
 _default_view = None
+_active_view = None
+_active_source = None
 _animation_scene = None
+_time_keeper = None
+_scalar_bars = {}
 
 
 def _get_session():
@@ -141,7 +146,7 @@ class _Proxy:
     def __init__(self, *args, **kwargs):
         sess = _get_session()
         kwargs = dict(kwargs)
-        register_name = kwargs.pop("registerName", None)
+        register_name = kwargs.pop("registrationName", kwargs.pop("registerName", None))
         input_kw = kwargs.pop("Input", None)
         source_kw = kwargs.pop("Source", None)
 
@@ -185,6 +190,8 @@ class _Proxy:
         object.__setattr__(self, "_node_id", node)
         object.__setattr__(self, "_props", {})
         _proxies[node] = self
+        global _active_source
+        _active_source = self
 
         self.Set(**kwargs)
 
@@ -193,6 +200,12 @@ class _Proxy:
         for k, v in kwargs.items():
             setattr(self, k, v)
         return self
+
+    def GetProperty(self, name):
+        return getattr(self, name, None)
+
+    def SetPropertyWithName(self, name, value):
+        setattr(self, name, value)
 
     # -- internal config access -------------------------------------------
 
@@ -885,19 +898,22 @@ _RUST_REPR_NAMES = {
 class RenderView:
     """Minimal `RenderView` proxy. `ViewSize` drives Render/SaveScreenshot."""
 
-    def __init__(self, view_type="RenderView"):
+    def __init__(self, view_type="RenderView", registrationName=None, **_kw):
         self.ViewType = view_type
+        self.RegistrationName = registrationName or view_type
         self.ViewSize = [1280, 720]
         self.Background = [0.32, 0.34, 0.43]
         self.CameraPosition = None
         self.CameraFocalPoint = None
         self.CameraViewUp = None
         self.CameraParallelScale = None
+        self.CameraParallelProjection = 0
         self.UseLightKit = None
         self.LightSwitch = None
         self.ViewTime = 0.0
         self.OrientationAxesVisibility = None
         self.StereoRender = None
+        self.InteractionMode = "3D"
 
     def Set(self, **kwargs):
         """ParaView 6 `view.Set(**kwargs)` batch property setter."""
@@ -905,20 +921,146 @@ class RenderView:
             setattr(self, k, v)
         return self
 
+    def ResetCamera(self, *_a, **_kw):
+        _get_session().reset_camera()
+
+    def Update(self):
+        return None
+
     def __repr__(self):
         return f"<RenderView {self.ViewSize[0]}x{self.ViewSize[1]}>"
 
 
+class Layout:
+    """ParaView `ViewLayout` proxy (`CreateLayout`, `AssignView`, `SplitHorizontal`, ...)."""
+
+    def __init__(self, name=None, **_kw):
+        self.name = name or f"Layout #{len(_layouts) + 1}"
+        self.RegistrationName = self.name
+        self._views = {}  # location -> view
+        self._size = [1280, 720]
+        self.SeparatorColor = [0.0, 0.0, 0.0]
+        self.SeparatorWidth = 1
+
+    def Set(self, **kwargs):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+        return self
+
+    def AssignView(self, location, view):
+        self._views[int(location)] = view
+        return view
+
+    def GetViewLocation(self, view):
+        for loc, v in self._views.items():
+            if v is view:
+                return loc
+        return -1
+
+    def SplitHorizontal(self, location=0, fraction=0.5):
+        return int(location) * 2 + 1
+
+    def SplitVertical(self, location=0, fraction=0.5):
+        return int(location) * 2 + 1
+
+    SplitViewHorizontal = SplitHorizontal
+    SplitViewVertical = SplitVertical
+
+    def SetSize(self, width, height):
+        self._size = [int(width), int(height)]
+        for v in self._views.values():
+            if v is not None:
+                v.ViewSize = list(self._size)
+
+    def GetSize(self):
+        return list(self._size)
+
+    def EqualizeViewsBoth(self):
+        pass
+
+    def EqualizeViewsHorizontally(self):
+        pass
+
+    def EqualizeViewsVertically(self):
+        pass
+
+    def __repr__(self):
+        return f"<Layout '{self.name}' views={len(self._views)}>"
+
+
+def CreateLayout(name=None):
+    layout = Layout(name=name)
+    _layouts.append(layout)
+    return layout
+
+
+def GetLayouts():
+    return {l.name: l for l in _layouts}
+
+
+def GetLayoutByName(name):
+    for l in _layouts:
+        if l.name == name:
+            return l
+    return CreateLayout(name=name)
+
+
+def GetLayout(view=None):
+    if view is None:
+        view = GetActiveView()
+    for l in _layouts:
+        if l.GetViewLocation(view) >= 0:
+            return l
+    if _layouts:
+        return _layouts[0]
+    l = CreateLayout()
+    l.AssignView(0, view)
+    return l
+
+
+def RemoveLayout(layout=None):
+    if layout in _layouts:
+        _layouts.remove(layout)
+
+
+def AssignViewToLayout(view=None, layout=None, hint=0):
+    if view is None:
+        view = GetActiveView()
+    if layout is None:
+        layout = GetLayout(view)
+    layout.AssignView(hint, view)
+    return True
+
+
+def EqualizeViewsBoth(layout=None):
+    pass
+
+
+def EqualizeViewsHorizontally(layout=None):
+    pass
+
+
+def EqualizeViewsVertically(layout=None):
+    pass
+
+
 def GetRenderView():
-    global _default_view
+    global _default_view, _active_view
     if _default_view is None:
         _default_view = RenderView()
         _views.append(_default_view)
+        if _active_view is None:
+            _active_view = _default_view
     return _default_view
 
 
 def GetActiveView():
-    return GetRenderView()
+    return _active_view if _active_view is not None else GetRenderView()
+
+
+def SetActiveView(view):
+    global _active_view
+    _active_view = view
 
 
 def GetViews():
@@ -927,10 +1069,55 @@ def GetViews():
     return list(_views)
 
 
-def CreateView(view_type="RenderView", **_kw):
-    v = RenderView(view_type)
+def GetRenderViews():
+    return GetViews()
+
+
+def CreateView(view_type="RenderView", **kw):
+    global _active_view, _default_view
+    v = RenderView(view_type, **kw)
     _views.append(v)
+    if _default_view is None:
+        _default_view = v
+    if _active_view is None:
+        _active_view = v
     return v
+
+
+def CreateRenderView(**params):
+    return CreateView("RenderView", **params)
+
+
+def Create2DRenderView(**params):
+    return CreateView("2DRenderView", **params)
+
+
+def FindView(name):
+    for v in _views:
+        if getattr(v, "RegistrationName", None) == name:
+            return v
+    return None
+
+
+def FindViewOrCreate(name, viewtype="RenderView"):
+    v = FindView(name)
+    if v is not None:
+        return v
+    return CreateView(viewtype, registrationName=name)
+
+
+def GetActiveViewOrCreate(viewtype="RenderView"):
+    if _active_view is not None:
+        return _active_view
+    return CreateView(viewtype)
+
+
+def ResetCameraToDirection(position, direction, up=None, view=None, sphere_bounds=None):
+    v = view or GetActiveView()
+    v.CameraPosition = list(position)
+    if up is not None:
+        v.CameraViewUp = list(up)
+    _get_session().reset_camera()
 
 
 def _view_size(view, image_resolution):
@@ -1129,15 +1316,55 @@ class DisplayProperties:
         if v:
             _get_session().set_representation(self._node_id, "Surface With Edges")
 
+    def SetScalarBarVisibility(self, view, visible):
+        self._scalar_bar_visible = bool(visible)
+        return self._scalar_bar_visible
+
+    def RescaleTransferFunctionToDataRange(self, clamp=False, custom_range=None):
+        arr_info = self.ColorArrayName
+        if not arr_info:
+            return
+        name = _scalar_name(arr_info)
+        if isinstance(custom_range, (list, tuple)) and len(custom_range) >= 2:
+            _get_session().set_scalar_range(self._node_id, float(custom_range[0]), float(custom_range[1]))
+            return
+        try:
+            info = _json.loads(_get_session().data_info_json(self._node_id))
+            for arr in info.get("point_arrays", []) + info.get("cell_arrays", []):
+                if arr["name"] == name:
+                    _get_session().set_scalar_range(self._node_id, arr["range"][0], arr["range"][1])
+                    break
+        except Exception:
+            pass
+
+    def RescaleTransferFunctionToDataRangeOverTime(self):
+        self.RescaleTransferFunctionToDataRange()
+
     def __repr__(self):
         return f"<DisplayProperties node {self._node_id}>"
 
 
-def GetDisplayProperties(proxy, view=None):
+def GetDisplayProperties(proxy=None, view=None):
+    if proxy is None:
+        proxy = GetActiveSource()
     return DisplayProperties(proxy, view)
 
 
-def ColorBy(rep, value):
+def GetRepresentation(proxy=None, view=None):
+    return GetDisplayProperties(proxy, view)
+
+
+def ShowAll(view=None):
+    sess = _get_session()
+    for nid, _name, _kind, _parent in sess.nodes():
+        sess.set_visible(nid, True)
+
+
+def HideUnusedScalarBars(view=None):
+    pass
+
+
+def ColorBy(rep, value=None, separate=False):
     """ColorBy(proxy, ('POINTS', 'RTData')) or ColorBy(proxy, None) for solid color."""
     sess = _get_session()
     nid = _proxy_id(rep)
@@ -1242,13 +1469,135 @@ class ColorTransferFunction:
         return f"<ColorTransferFunction '{self._array}'>"
 
 
-def GetColorTransferFunction(array_name, proxy=None):
-    return ColorTransferFunction(_scalar_name(array_name), proxy)
+def GetColorTransferFunction(array_name, representation=None, separate=False, **params):
+    proxy = representation._proxy if isinstance(representation, DisplayProperties) else representation
+    ctf = ColorTransferFunction(_scalar_name(array_name), proxy)
+    if params:
+        ctf.Set(**params)
+    return ctf
+
+
+def CreateLookupTable(**params):
+    ctf = ColorTransferFunction("")
+    if params:
+        ctf.Set(**params)
+    return ctf
+
+
+def AssignLookupTable(array_info, lut_name, range_over=None):
+    ctf = GetColorTransferFunction(array_info)
+    ctf.ApplyPreset(lut_name, True)
+    return ctf
+
+
+class PiecewiseFunction:
+    """`GetOpacityTransferFunction('RTData')` — piecewise opacity curve stub."""
+
+    def __init__(self, array_name=""):
+        self._array = array_name
+        self.Points = [0.0, 0.0, 0.5, 0.0, 1.0, 1.0, 0.5, 0.0]
+
+    def Set(self, **kwargs):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+        return self
+
+    def RescaleTransferFunction(self, min_val, max_val):
+        if len(self.Points) >= 8:
+            self.Points[0] = float(min_val)
+            self.Points[-4] = float(max_val)
+
+    def InvertTransferFunction(self):
+        pass
+
+    def __repr__(self):
+        return f"<PiecewiseFunction '{self._array}'>"
+
+
+def GetOpacityTransferFunction(arrayname, representation=None, separate=False, **params):
+    otf = PiecewiseFunction(_scalar_name(arrayname))
+    if params:
+        otf.Set(**params)
+    return otf
+
+
+def CreatePiecewiseFunction(**params):
+    otf = PiecewiseFunction("")
+    if params:
+        otf.Set(**params)
+    return otf
+
+
+class TransferFunction2D:
+    def __init__(self, array_name=""):
+        self._array = array_name
+
+    def Set(self, **kwargs):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+        return self
+
+
+def GetTransferFunction2D(arrayname, representation=None, separate=False, **params):
+    tf = TransferFunction2D(_scalar_name(arrayname))
+    if params:
+        tf.Set(**params)
+    return tf
+
+
+class ScalarBar:
+    """`GetScalarBar(lut, view)` — scalar bar representation stub."""
+
+    def __init__(self, ctf, view=None):
+        self._ctf = ctf
+        self._view = view
+        self.Title = getattr(ctf, "_array", "")
+        self.ComponentTitle = ""
+        self.Visibility = 1
+        self.Orientation = "Vertical"
+        self.Position = [0.85, 0.1]
+
+    def Set(self, **kwargs):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+        return self
+
+    def __repr__(self):
+        return f"<ScalarBar '{self.Title}'>"
+
+
+def GetScalarBar(ctf, view=None):
+    key = (getattr(ctf, "_array", ""), id(view))
+    if key not in _scalar_bars:
+        _scalar_bars[key] = ScalarBar(ctf, view)
+    return _scalar_bars[key]
 
 
 # ---------------------------------------------------------------------------
 # Pipeline management
 # ---------------------------------------------------------------------------
+
+
+def SetActiveSource(source):
+    global _active_source
+    _active_source = source
+
+
+def GetActiveSource():
+    if _active_source is not None and _active_source._node_id in _proxies:
+        return _active_source
+    sources = GetSources()
+    return list(sources.values())[-1] if sources else None
+
+
+def FindSource(name):
+    return GetSources().get(name)
+
+
+def UpdatePipeline(time=None, proxy=None):
+    p = proxy or GetActiveSource()
+    if p is not None and hasattr(p, "UpdatePipeline"):
+        p.UpdatePipeline(time=time)
 
 
 def _shell_proxy(node_id, name, kind):
@@ -1285,12 +1634,15 @@ def GetRepresentations():
 
 
 def Delete(proxy=None):
+    global _active_source
     if proxy is None:
         raise TypeError("Delete() missing required argument: proxy")
     nid = _proxy_id(proxy)
     removed = _get_session().remove_node(nid)
     for r in removed:
         _proxies.pop(r, None)
+    if _active_source is not None and _active_source._node_id not in _proxies:
+        _active_source = None
 
 
 def RenameSource(new_name, proxy):
@@ -1399,15 +1751,55 @@ def _EnableFirstRenderCameraReset():
     _first_render_camera_reset = True
 
 
+class TimeKeeper:
+    """`GetTimeKeeper()` — tracks current time and available timestep values."""
+
+    def __init__(self):
+        self._time = 0.0
+
+    @property
+    def Time(self):
+        return self._time
+
+    @Time.setter
+    def Time(self, t):
+        self._time = float(t)
+        _get_session().set_time(self._time)
+
+    @property
+    def TimestepValues(self):
+        return _get_session().time_steps()
+
+    def Set(self, **kwargs):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+        return self
+
+
+def GetTimeKeeper():
+    global _time_keeper
+    if _time_keeper is None:
+        _time_keeper = TimeKeeper()
+    return _time_keeper
+
+
 def Disconnect(*_a, **_kw):
-    global _session, _proxies, _views, _default_view, _animation_scene, _first_render_camera_reset
+    global _session, _proxies, _views, _layouts, _default_view, _active_view, _active_source, _animation_scene, _time_keeper, _scalar_bars, _first_render_camera_reset
     _session = None
     _proxies = {}
     _views = []
+    _layouts = []
     _default_view = None
+    _active_view = None
+    _active_source = None
     _animation_scene = None
+    _time_keeper = None
+    _scalar_bars = {}
     _first_render_camera_reset = True
     return None
+
+
+ResetSession = Disconnect
 
 
 class _Version:
@@ -1436,19 +1828,48 @@ def ImportFile(*_a, **_kw):
     raise NotImplementedError("ImportFile is not supported by the paraviz shim; use a *Reader proxy")
 
 
+# ParaView naming aliases used in traces and legacy scripts
+PlotOverLine = _CLASSES["ProbeOverLine"]
+CleantoGrid = _CLASSES["Clean"]
+CleanCellstoGrid = _CLASSES["Clean"]
+CellDatatoPointData = _CLASSES["CellDataToPointData"]
+PointDatatoCellData = _CLASSES["PointDataToCellData"]
+NRRDReader = _CLASSES["NrrdReader"]
+NIfTIReader = _CLASSES["NIFTIReader"]
+
+_ALIAS_NAMES = [
+    "PlotOverLine", "CleantoGrid", "CleanCellstoGrid",
+    "CellDatatoPointData", "PointDatatoCellData",
+    "NRRDReader", "NIfTIReader",
+]
+
 __all__ = (
     sorted(_CLASSES.keys())
+    + _ALIAS_NAMES
     + [
-        "RenderView", "AnimationScene", "DisplayProperties", "ColorTransferFunction",
+        "RenderView", "Layout", "AnimationScene", "TimeKeeper",
+        "DisplayProperties", "ColorTransferFunction", "PiecewiseFunction",
+        "TransferFunction2D", "ScalarBar",
         "DataInformation", "ArrayInformation", "FieldInformation",
-        "Connect", "Disconnect", "GetParaViewVersion", "GetParaViewStateVersion",
-        "GetRenderView", "GetActiveView", "GetViews", "CreateView",
-        "Render", "RenderAllViews", "Interact", "ResetCamera",
+        "Connect", "Disconnect", "ResetSession",
+        "GetParaViewVersion", "GetParaViewStateVersion",
+        "CreateLayout", "GetLayout", "GetLayouts", "GetLayoutByName",
+        "RemoveLayout", "AssignViewToLayout",
+        "EqualizeViewsBoth", "EqualizeViewsHorizontally", "EqualizeViewsVertically",
+        "GetRenderView", "GetActiveView", "SetActiveView", "GetActiveViewOrCreate",
+        "GetViews", "GetRenderViews", "CreateView", "CreateRenderView",
+        "Create2DRenderView", "FindView", "FindViewOrCreate",
+        "SetActiveSource", "GetActiveSource", "FindSource", "UpdatePipeline",
+        "Render", "RenderAllViews", "Interact", "ResetCamera", "ResetCameraToDirection",
         "SaveScreenshot", "SaveAnimation", "SaveData",
-        "Show", "Hide", "HideAll", "ColorBy",
-        "GetDisplayProperties", "GetColorTransferFunction", "GetRepresentations",
+        "Show", "ShowAll", "Hide", "HideAll", "HideUnusedScalarBars", "ColorBy",
+        "GetDisplayProperties", "GetRepresentation",
+        "GetColorTransferFunction", "CreateLookupTable", "AssignLookupTable",
+        "GetOpacityTransferFunction", "CreatePiecewiseFunction", "GetTransferFunction2D",
+        "GetScalarBar", "GetRepresentations",
         "GetSources", "GetFilters", "Delete", "RenameSource",
-        "GetAnimationScene", "LoadPlugin", "ImportFile", "Fetch", "FetchData",
+        "GetAnimationScene", "GetTimeKeeper",
+        "LoadPlugin", "ImportFile", "Fetch", "FetchData",
         "_DisableFirstRenderCameraReset", "_EnableFirstRenderCameraReset",
     ]
 )

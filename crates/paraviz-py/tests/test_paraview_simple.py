@@ -427,3 +427,48 @@ def test_paraview6_trace_set_and_disable_first_render_camera_reset():
     rep = Show(w)
     rep.Set(Representation="Wireframe")
     assert rep.Representation == "Wireframe"
+
+
+def test_paraview_full_trace_layout_and_helpers(tmp_path):
+    """End-to-end ParaView 6 trace pattern: CreateLayout, registrationName, LUT, OTF, ScalarBar."""
+    _DisableFirstRenderCameraReset()
+    renderView1 = CreateRenderView()
+    renderView1.Set(ViewSize=[400, 300], Background=[0.2, 0.2, 0.2])
+
+    layout1 = CreateLayout(name="Layout #1")
+    layout1.AssignView(0, renderView1)
+    layout1.SetSize(400, 300)
+    assert GetLayout(renderView1) is layout1
+    assert "Layout #1" in GetLayouts()
+    assert FindViewOrCreate("RenderView", viewtype="RenderView") is renderView1
+
+    w = Wavelet(registrationName="Wavelet1")
+    w.Set(WholeExtent=[-3, 3, -3, 3, -3, 3])
+    assert GetActiveSource() is w
+    assert FindSource("Wavelet1") is w
+
+    sl = Slice(registrationName="Slice1", Input=w)
+    sl.Set(SliceType="Plane")
+    SetActiveSource(sl)
+    assert GetActiveSource() is sl
+    UpdatePipeline(proxy=sl)
+
+    rep = Show(sl, renderView1, representationType="Surface")
+    assert GetRepresentation(sl, renderView1).Representation == "Surface"
+    ColorBy(rep, ("POINTS", "RTData"), separate=False)
+    rep.RescaleTransferFunctionToDataRange(True, False)
+    assert rep.SetScalarBarVisibility(renderView1, True) is True
+
+    lut = GetColorTransferFunction("RTData")
+    otf = GetOpacityTransferFunction("RTData")
+    otf.Set(Points=[0.0, 0.0, 0.5, 0.0, 255.0, 1.0, 0.5, 0.0])
+    sb = GetScalarBar(lut, renderView1)
+    sb.Set(Title="RTData", ComponentTitle="Value")
+    assert sb.Title == "RTData"
+
+    tk = GetTimeKeeper()
+    assert isinstance(tk.TimestepValues, list)
+
+    png = str(tmp_path / "trace_out.png")
+    SaveScreenshot(png, renderView1)
+    assert os.path.getsize(png) > 1000
