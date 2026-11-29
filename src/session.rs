@@ -1024,6 +1024,36 @@ impl ParaViz {
         Ok(())
     }
 
+    /// Sets explicit camera parameters (any `None` field leaves the current value unchanged).
+    pub fn set_camera(
+        &mut self,
+        position: Option<[f32; 3]>,
+        focal_point: Option<[f32; 3]>,
+        view_up: Option<[f32; 3]>,
+        orthographic: Option<bool>,
+        ortho_scale: Option<f32>,
+        fov_y_deg: Option<f32>,
+    ) {
+        if let Some(p) = position {
+            self.camera.position = glam::Vec3::from_array(p);
+        }
+        if let Some(t) = focal_point {
+            self.camera.target = glam::Vec3::from_array(t);
+        }
+        if let Some(u) = view_up {
+            self.camera.up = glam::Vec3::from_array(u);
+        }
+        if let Some(ortho) = orthographic {
+            self.camera.orthographic = ortho;
+        }
+        if let Some(scale) = ortho_scale {
+            self.camera.ortho_scale = scale;
+        }
+        if let Some(fov) = fov_y_deg {
+            self.camera.fov_y_deg = fov;
+        }
+    }
+
     fn ensure_renderer(&mut self) -> Result<&mut WebGpuRenderer, SessionError> {
         if self.renderer.is_none() {
             self.renderer = Some(WebGpuRenderer::new_headless()?);

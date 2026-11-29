@@ -495,3 +495,41 @@ def test_servermanager_star_import_and_slice_type():
     cl.ClipType.Radius = 2.0
     assert cl.ClipType == "Sphere"
     assert cl.ClipType.Radius == pytest.approx(2.0)
+
+
+def test_view_camera_and_pre_show_lut_colors(tmp_path):
+    view = CreateView("RenderView")
+    view.Set(
+        ViewSize=[640, 128],
+        InteractionMode="2D",
+        CenterOfRotation=[0.0, 0.0, 8.1],
+        CameraPosition=[-30.0, 0.0, 8.1],
+        CameraFocalPoint=[0.0, 0.0, 8.1],
+        CameraViewUp=[0.0, 1.0, 0.0],
+        CameraParallelScale=1.1,
+    )
+    assert view.CameraParallelProjection == 1
+
+    w = Wavelet()
+    lut = GetColorTransferFunction("RTData")
+    lut.ApplyPreset("Viridis", False)
+    lut.RGBPoints = [50.0, 0.0, 0.0, 1.0, 200.0, 1.0, 0.0, 0.0]
+    lut.RescaleTransferFunction(50.0, 200.0)
+
+    rep = Show(w, view)
+    ColorBy(rep, ("POINTS", "RTData"))
+
+    import json
+    sess = GetActiveView()
+    assert sess is view
+    from paraview.simple import _get_session
+    style = json.loads(_get_session().style_json(w._node_id))
+    assert style["scalar_range"] == pytest.approx([50.0, 200.0])
+    stops = style["colormap"]["stops"]
+    assert len(stops) == 2
+    assert stops[0]["t"] == pytest.approx(0.0)
+    assert stops[1]["t"] == pytest.approx(1.0)
+
+    png = str(tmp_path / "cam_2d.png")
+    SaveScreenshot(png, view)
+    assert os.path.getsize(png) > 500

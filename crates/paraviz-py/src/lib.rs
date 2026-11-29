@@ -68,15 +68,16 @@ fn parse_representation(s: &str) -> Option<Representation> {
 
 fn parse_colormap(s: &str) -> Option<ColorMapPreset> {
     Some(match s.to_ascii_lowercase().replace(['_', '-', ' ', '(', ')'], "").as_str() {
-        "coolwarm" | "cool2warm" | "cooltowarm" | "cool2warmmatplotlib" => ColorMapPreset::CoolToWarm,
+        "coolwarm" | "cool2warm" | "cooltowarm" | "cool2warmmatplotlib" | "coolwarmextended"
+        | "cooltowarmextended" | "bwr" => ColorMapPreset::CoolToWarm,
         "viridis" | "viridismatplotlib" => ColorMapPreset::Viridis,
         "plasma" | "plasmamatplotlib" => ColorMapPreset::Plasma,
         "inferno" | "infernomatplotlib" => ColorMapPreset::Inferno,
         "magma" | "magmamatplotlib" => ColorMapPreset::Magma,
-        "turbo" => ColorMapPreset::Turbo,
+        "turbo" | "jet" => ColorMapPreset::Turbo,
         "fast" => ColorMapPreset::Fast,
-        "rainbow" => ColorMapPreset::Rainbow,
-        "grayscale" | "grey" | "gray" => ColorMapPreset::Grayscale,
+        "rainbow" | "rainbowdesaturated" | "bluetoredrainbow" => ColorMapPreset::Rainbow,
+        "grayscale" | "grey" | "gray" | "xray" => ColorMapPreset::Grayscale,
         "blueredyellow" | "bluered" => ColorMapPreset::BlueRedYellow,
         "cividis" => ColorMapPreset::Cividis,
         _ => return None,
@@ -466,24 +467,39 @@ impl PySession {
         Ok(())
     }
 
-    /// Sets a custom color map from a flat ParaView `RGBPoints` list `[t, r, g, b, ...]` (0..1).
+    /// Sets a custom color map from a flat ParaView `RGBPoints` list `[t, r, g, b, ...]`.
+    /// If `t` values span outside `[0, 1]` (ParaView data-space control points),
+    /// normalizes them to `[0, 1]` and sets the node's scalar range accordingly.
     fn set_custom_colormap(&mut self, id: u64, rgb_points: Vec<f64>) -> PyResult<()> {
         if rgb_points.len() % 4 != 0 || rgb_points.is_empty() {
             return Err(PyRuntimeError::new_err(
                 "RGBPoints must be a non-empty flat [t, r, g, b, ...] list",
             ));
         }
+        let t_min = rgb_points.chunks(4).map(|c| c[0]).fold(f64::INFINITY, f64::min);
+        let t_max = rgb_points.chunks(4).map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
+        let data_space = (t_min < 0.0 || t_max > 1.0) && t_max > t_min;
         let stops = rgb_points
             .chunks(4)
-            .map(|c| ColorStop {
-                t: c[0] as f32,
-                rgb: [c[1] as f32, c[2] as f32, c[3] as f32],
+            .map(|c| {
+                let t = if data_space {
+                    (c[0] - t_min) / (t_max - t_min)
+                } else {
+                    c[0]
+                };
+                ColorStop {
+                    t: t as f32,
+                    rgb: [c[1] as f32, c[2] as f32, c[3] as f32],
+                }
             })
             .collect();
         let mut map = ColorMap::from_preset(ColorMapPreset::CoolToWarm);
         map.name = "Custom".to_string();
         map.stops = stops;
-        self.inner.show(NodeId(id)).custom_colormap(map);
+        let handle = self.inner.show(NodeId(id)).custom_colormap(map);
+        if data_space {
+            handle.scalar_range(t_min, t_max);
+        }
         Ok(())
     }
 
@@ -593,6 +609,36 @@ impl PySession {
 
     fn reset_camera(&mut self) -> PyResult<()> {
         self.inner.reset_camera().map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (position=None, focal_point=None, view_up=None, parallel_projection=None, parallel_scale=None, view_angle=None))]
+    fn set_camera(
+        &mut self,
+        position: Option<[f32; 3]>,
+        focal_point: Option<[f32; 3]>,
+        view_up: Option<[f32; 3]>,
+        parallel_projection: Option<bool>,
+        parallel_scale: Option<f32>,
+        view_angle: Option<f32>,
+    ) {
+        self.inner.set_camera(
+            position,
+            focal_point,
+            view_up,
+            parallel_projection,
+            parallel_scale,
+            view_angle,
+        );
+    }
+
+    #[pyo3(signature = (top, bottom=None))]
+    fn set_background(&mut self, top: [f32; 3], bottom: Option<[f32; 3]>) {
+        self.inner.settings.bg_top = top;
+        self.inner.settings.bg_bottom = bottom.unwrap_or(top);
+    }
+
+    fn set_axes_gizmo(&mut self, visible: bool) {
+        self.inner.settings.show_axes_gizmo = visible;
     }
 
     fn render_turntable_gif(

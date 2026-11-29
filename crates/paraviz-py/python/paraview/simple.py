@@ -38,6 +38,7 @@ _active_source = None
 _animation_scene = None
 _time_keeper = None
 _scalar_bars = {}
+_luts = {}
 
 
 def _get_session():
@@ -970,29 +971,42 @@ class RenderView:
     """Minimal `RenderView` proxy. `ViewSize` drives Render/SaveScreenshot."""
 
     def __init__(self, view_type="RenderView", registrationName=None, **_kw):
+        object.__setattr__(self, "_custom_bg", False)
         self.ViewType = view_type
         self.RegistrationName = registrationName or view_type
         self.ViewSize = [1280, 720]
         self.Background = [0.32, 0.34, 0.43]
+        self.Background2 = None
         self.CameraPosition = None
         self.CameraFocalPoint = None
         self.CameraViewUp = None
         self.CameraParallelScale = None
         self.CameraParallelProjection = 0
+        self.CameraViewAngle = None
         self.UseLightKit = None
         self.LightSwitch = None
         self.ViewTime = 0.0
         self.OrientationAxesVisibility = None
         self.StereoRender = None
         self.InteractionMode = "3D"
+        object.__setattr__(self, "_custom_bg", False)
+
+    def __setattr__(self, name, value):
+        if name in ("Background", "Background2") and value is not None:
+            object.__setattr__(self, "_custom_bg", True)
+        if name == "InteractionMode" and str(value).upper() == "2D":
+            object.__setattr__(self, "CameraParallelProjection", 1)
+        object.__setattr__(self, name, value)
 
     def Set(self, **kwargs):
         """ParaView 6 `view.Set(**kwargs)` batch property setter."""
         for k, v in kwargs.items():
             setattr(self, k, v)
+        _sync_view(self)
         return self
 
     def ResetCamera(self, *_a, **_kw):
+        _clear_view_camera(self)
         _get_session().reset_camera()
 
     def Update(self):
@@ -1199,8 +1213,45 @@ def _view_size(view, image_resolution):
     return [int(GetRenderView().ViewSize[0]), int(GetRenderView().ViewSize[1])]
 
 
+def _clear_view_camera(v):
+    if v is None:
+        return
+    v.CameraPosition = None
+    v.CameraFocalPoint = None
+    v.CameraViewUp = None
+    v.CameraParallelScale = None
+
+
+def _sync_view(view=None):
+    v = view or GetActiveView()
+    if v is None:
+        return
+    sess = _get_session()
+    pos = [float(x) for x in v.CameraPosition] if v.CameraPosition is not None else None
+    fp = [float(x) for x in v.CameraFocalPoint] if v.CameraFocalPoint is not None else None
+    up = [float(x) for x in v.CameraViewUp] if v.CameraViewUp is not None else None
+    ortho = bool(v.CameraParallelProjection) or (str(v.InteractionMode).upper() == "2D")
+    pscale = float(v.CameraParallelScale) if v.CameraParallelScale is not None else None
+    vangle = float(v.CameraViewAngle) if v.CameraViewAngle is not None else None
+    sess.set_camera(
+        position=pos,
+        focal_point=fp,
+        view_up=up,
+        parallel_projection=ortho,
+        parallel_scale=pscale,
+        view_angle=vangle,
+    )
+    if getattr(v, "_custom_bg", False) and v.Background is not None:
+        bg1 = [float(x) for x in v.Background[:3]]
+        bg2 = [float(x) for x in v.Background2[:3]] if v.Background2 is not None else None
+        sess.set_background(bg1, bg2)
+    if v.OrientationAxesVisibility is not None:
+        sess.set_axes_gizmo(bool(v.OrientationAxesVisibility))
+
+
 def Render(view=None):
     sess = _get_session()
+    _sync_view(view)
     sess.update_visible()
     w, h = _view_size(view, None)
     if sess.gpu_available():
@@ -1218,11 +1269,13 @@ def Interact(view=None):
 
 
 def ResetCamera(view=None):
+    _clear_view_camera(view or GetActiveView())
     _get_session().reset_camera()
 
 
 def SaveScreenshot(filename, view=None, ImageResolution=None, **_kw):
     sess = _get_session()
+    _sync_view(view)
     sess.update_visible()
     w, h = _view_size(view, ImageResolution)
     sess.render_png(str(filename), w, h)
@@ -1231,6 +1284,7 @@ def SaveScreenshot(filename, view=None, ImageResolution=None, **_kw):
 def SaveAnimation(filename, view=None, ImageResolution=None, **kw):
     # Animated export: reuse the turntable GIF pipeline when filename ends with .gif
     sess = _get_session()
+    _sync_view(view)
     if str(filename).lower().endswith(".gif"):
         w, h = _view_size(view, ImageResolution)
         sess.render_turntable_gif(str(filename), w, h, int(kw.get("frames", 36)), int(kw.get("delay_ms", 100)))
@@ -1258,20 +1312,37 @@ def Show(proxy=None, view=None, **kwargs):
     nid = _proxy_id(proxy)
     sess.set_visible(nid, True)
     # ParaView <= 5.x kwarg `representation`, ParaView 6.x kwarg `representationType`
-    repr_ = kwargs.pop("representationType", kwargs.get("representation", "Surface"))
+    repr_ = kwargs.pop("representationType", kwargs.pop("representation", "Surface"))
     if repr_ is not None:
         sess.set_representation(nid, _REPRESENTATIONS.get(str(repr_).lower(), str(repr_)))
     # ParaView colors newly shown pipelines by the active point scalars.
     try:
         style = _json.loads(sess.style_json(nid))
-        if isinstance(style.get("color_by"), dict) and "Solid" in style["color_by"]:
+        cb = style.get("color_by", {})
+        if isinstance(cb, dict) and "Solid" in cb:
             info = _json.loads(sess.data_info_json(nid))
             active = info.get("active_scalars")
             if active:
                 sess.set_color_by(nid, "POINTS", active, None)
+                lut = _luts.get((active, None))
+                if lut is not None:
+                    lut._apply_to_node(nid)
+        elif isinstance(cb, dict):
+            arr = None
+            if "PointScalar" in cb:
+                arr = cb["PointScalar"]["array"]
+            elif "CellScalar" in cb:
+                arr = cb["CellScalar"]["array"]
+            if arr:
+                lut = _luts.get((arr, None))
+                if lut is not None:
+                    lut._apply_to_node(nid)
     except Exception:
         pass
-    return GetDisplayProperties(proxy, view)
+    dp = GetDisplayProperties(proxy, view)
+    if kwargs:
+        dp.Set(**kwargs)
+    return dp
 
 
 def Hide(proxy, view=None):
@@ -1367,7 +1438,38 @@ class DisplayProperties:
 
     @DiffuseColor.setter
     def DiffuseColor(self, v):
-        _get_session().set_solid_color(self._node_id, [float(x) for x in v])
+        rgba = [float(x) for x in v]
+        if len(rgba) == 3:
+            rgba.append(float(self.Opacity))
+        _get_session().set_solid_color(self._node_id, rgba)
+
+    @property
+    def Color(self):
+        return self.DiffuseColor
+
+    @Color.setter
+    def Color(self, v):
+        self.DiffuseColor = v
+
+    @property
+    def AmbientColor(self):
+        return self.DiffuseColor
+
+    @AmbientColor.setter
+    def AmbientColor(self, v):
+        self.DiffuseColor = v
+
+    @property
+    def LookupTable(self):
+        arr = self.ColorArrayName
+        if arr:
+            return GetColorTransferFunction(_scalar_name(arr), self)
+        return None
+
+    @LookupTable.setter
+    def LookupTable(self, lut):
+        if isinstance(lut, ColorTransferFunction):
+            lut._apply_to_node(self._node_id)
 
     @property
     def EdgeColor(self):
@@ -1442,7 +1544,13 @@ def ColorBy(rep, value=None, separate=False):
     if value is None:
         sess.set_solid_color(nid, [1.0, 1.0, 1.0, 1.0])
     else:
-        sess.set_color_by(nid, _assoc_of(value), _scalar_name(value), _component_of(value))
+        arr = _scalar_name(value)
+        sess.set_color_by(nid, _assoc_of(value), arr, _component_of(value))
+        lut = _luts.get((arr, nid)) if separate else None
+        if lut is None:
+            lut = _luts.get((arr, None))
+        if lut is not None:
+            lut._apply_to_node(nid)
 
 
 # ---------------------------------------------------------------------------
@@ -1458,12 +1566,22 @@ class ColorTransferFunction:
         self._proxy = proxy
         self._preset = None
         self._rgb_points = None
+        self._scalar_range = None
 
     def Set(self, **kwargs):
         """ParaView 6 `lut.Set(**kwargs)` batch property setter."""
         for k, v in kwargs.items():
             setattr(self, k, v)
         return self
+
+    def _apply_to_node(self, nid):
+        sess = _get_session()
+        if self._preset is not None:
+            sess.set_colormap(nid, self._preset)
+        if self._rgb_points is not None:
+            sess.set_custom_colormap(nid, self._rgb_points)
+        if self._scalar_range is not None:
+            sess.set_scalar_range(nid, self._scalar_range[0], self._scalar_range[1])
 
     def _targets(self):
         sess = _get_session()
@@ -1523,8 +1641,9 @@ class ColorTransferFunction:
 
     def RescaleTransferFunction(self, min_val, max_val):
         sess = _get_session()
+        self._scalar_range = (float(min_val), float(max_val))
         for nid in self._targets():
-            sess.set_scalar_range(nid, float(min_val), float(max_val))
+            sess.set_scalar_range(nid, self._scalar_range[0], self._scalar_range[1])
 
     def InvertTransferFunction(self):
         pts = self.RGBPoints
@@ -1542,7 +1661,12 @@ class ColorTransferFunction:
 
 def GetColorTransferFunction(array_name, representation=None, separate=False, **params):
     proxy = representation._proxy if isinstance(representation, DisplayProperties) else representation
-    ctf = ColorTransferFunction(_scalar_name(array_name), proxy)
+    arr = _scalar_name(array_name)
+    key = (arr, proxy._node_id if (separate and proxy is not None) else None)
+    ctf = _luts.get(key)
+    if ctf is None:
+        ctf = ColorTransferFunction(arr, proxy if separate else None)
+        _luts[key] = ctf
     if params:
         ctf.Set(**params)
     return ctf
@@ -1855,7 +1979,7 @@ def GetTimeKeeper():
 
 
 def Disconnect(*_a, **_kw):
-    global _session, _proxies, _views, _layouts, _default_view, _active_view, _active_source, _animation_scene, _time_keeper, _scalar_bars, _first_render_camera_reset
+    global _session, _proxies, _views, _layouts, _default_view, _active_view, _active_source, _animation_scene, _time_keeper, _scalar_bars, _luts, _first_render_camera_reset
     _session = None
     _proxies = {}
     _views = []
@@ -1866,6 +1990,7 @@ def Disconnect(*_a, **_kw):
     _animation_scene = None
     _time_keeper = None
     _scalar_bars = {}
+    _luts = {}
     _first_render_camera_reset = True
     return None
 
