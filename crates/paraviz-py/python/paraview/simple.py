@@ -1400,10 +1400,10 @@ class DisplayProperties:
 
     @ColorArrayName.setter
     def ColorArrayName(self, v):
-        if v is None:
+        if v is None or not _scalar_name(v):
             _get_session().set_solid_color(self._node_id, [1.0, 1.0, 1.0, 1.0])
         else:
-            _get_session().set_color_by(self._node_id, _assoc_of(v), _scalar_name(v), _component_of(v))
+            ColorBy(self, v)
 
     @property
     def Opacity(self):
@@ -1491,6 +1491,12 @@ class DisplayProperties:
 
     def SetScalarBarVisibility(self, view, visible):
         self._scalar_bar_visible = bool(visible)
+        arr = self.ColorArrayName
+        if arr:
+            sb = GetScalarBar(GetColorTransferFunction(_scalar_name(arr), self), view)
+            sb.Visibility = 1 if visible else 0
+        else:
+            _get_session().set_scalar_bar(bool(visible))
         return self._scalar_bar_visible
 
     def RescaleTransferFunctionToDataRange(self, clamp=False, custom_range=None):
@@ -1741,9 +1747,11 @@ def GetTransferFunction2D(arrayname, representation=None, separate=False, **para
 
 
 class ScalarBar:
-    """`GetScalarBar(lut, view)` — scalar bar representation stub."""
+    """`GetScalarBar(lut, view)` — scalar bar representation."""
 
     def __init__(self, ctf, view=None):
+        object.__setattr__(self, "_custom_pos", False)
+        object.__setattr__(self, "_ready", False)
         self._ctf = ctf
         self._view = view
         self.Title = getattr(ctf, "_array", "")
@@ -1751,11 +1759,43 @@ class ScalarBar:
         self.Visibility = 1
         self.Orientation = "Vertical"
         self.Position = [0.85, 0.1]
+        self.WindowLocation = "Lower Right Corner"
+        self.AutoOrient = 1
+        self.TitleBold = 0
+        self.ScalarBarLength = 0.33
+        object.__setattr__(self, "_ready", True)
+        self._sync()
+
+    def __setattr__(self, name, value):
+        if name == "Position" and value is not None:
+            object.__setattr__(self, "_custom_pos", True)
+        object.__setattr__(self, name, value)
+        if not name.startswith("_") and getattr(self, "_ready", False):
+            self._sync()
 
     def Set(self, **kwargs):
         for k, v in kwargs.items():
-            setattr(self, k, v)
+            if k == "Position" and v is not None:
+                object.__setattr__(self, "_custom_pos", True)
+            object.__setattr__(self, k, v)
+        self._sync()
         return self
+
+    def _sync(self):
+        title = str(self.Title or "")
+        comp = str(self.ComponentTitle or "").strip()
+        full_title = f"{title} ({comp})" if (title and comp) else (title or comp)
+        horiz = str(self.Orientation).lower().startswith("horiz")
+        pos = None
+        if getattr(self, "_custom_pos", False) and self.Position is not None:
+            # ParaView Position is bottom-left [0..1]; ScalarBarConfig.pos is top-left [0..1].
+            pos = [float(self.Position[0]), float(1.0 - self.Position[1])]
+        _get_session().set_scalar_bar(
+            bool(self.Visibility),
+            title=full_title,
+            pos=pos,
+            horizontal=horiz,
+        )
 
     def __repr__(self):
         return f"<ScalarBar '{self.Title}'>"
@@ -1765,6 +1805,8 @@ def GetScalarBar(ctf, view=None):
     key = (getattr(ctf, "_array", ""), id(view))
     if key not in _scalar_bars:
         _scalar_bars[key] = ScalarBar(ctf, view)
+    else:
+        _scalar_bars[key]._sync()
     return _scalar_bars[key]
 
 

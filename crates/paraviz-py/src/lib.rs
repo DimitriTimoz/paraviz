@@ -641,6 +641,28 @@ impl PySession {
         self.inner.settings.show_axes_gizmo = visible;
     }
 
+    #[pyo3(signature = (visible, title=None, pos=None, horizontal=None))]
+    fn set_scalar_bar(
+        &mut self,
+        visible: bool,
+        title: Option<String>,
+        pos: Option<[f32; 2]>,
+        horizontal: Option<bool>,
+    ) {
+        self.inner.settings.show_scalar_bar = visible;
+        if let Some(t) = title {
+            self.inner.settings.scalar_bar.custom_title =
+                if t.trim().is_empty() { None } else { Some(t) };
+        }
+        if let Some(p) = pos {
+            self.inner.settings.scalar_bar.pos =
+                Some([p[0].clamp(0.0, 0.95), p[1].clamp(0.0, 0.95)]);
+        }
+        if let Some(h) = horizontal {
+            self.inner.settings.scalar_bar.horizontal = h;
+        }
+    }
+
     fn render_turntable_gif(
         &mut self,
         path: &str,
