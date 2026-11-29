@@ -281,6 +281,10 @@ class _Proxy:
             return props[name]
         pm = type(self)._prop_map
         if name in pm:
+            if name in ("SliceType", "ClipType"):
+                sub = _ImplicitFunctionProxy(self, name, "Plane")
+                props[name] = sub
+                return sub
             entry = pm[name]
             if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], tuple):
                 path = entry[0]
@@ -518,8 +522,75 @@ SOURCES = {
 }
 
 
+class _ImplicitFunctionProxy:
+    """Sub-proxy for `Slice.SliceType` and `Clip.ClipType` (e.g. Plane, Sphere, Box)."""
+
+    def __init__(self, parent, prop_name, kind="Plane"):
+        object.__setattr__(self, "_parent", parent)
+        object.__setattr__(self, "_prop_name", prop_name)
+        object.__setattr__(self, "_kind", kind)
+        object.__setattr__(self, "_props", {})
+
+    def Set(self, **kwargs):
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+        return self
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        props = object.__getattribute__(self, "_props")
+        if name in props:
+            return props[name]
+        parent = object.__getattribute__(self, "_parent")
+        if name in ("Origin", "Normal", "Center", "Radius", "Bounds"):
+            val = getattr(parent, name, None)
+            if val is not None:
+                return val
+            defaults = {
+                "Origin": [0.0, 0.0, 0.0],
+                "Normal": [1.0, 0.0, 0.0],
+                "Center": [0.0, 0.0, 0.0],
+                "Radius": 0.5,
+                "Bounds": [-1.0, 1.0, -1.0, 1.0, -1.0, 1.0],
+            }
+            return defaults[name]
+        return None
+
+    def __setattr__(self, name, value):
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+            return
+        props = object.__getattribute__(self, "_props")
+        props[name] = value
+        if name in ("Origin", "Normal", "Center", "Radius", "Bounds"):
+            parent = object.__getattribute__(self, "_parent")
+            if name in type(parent)._prop_map:
+                setattr(parent, name, value)
+
+    def __eq__(self, other):
+        if isinstance(other, str):
+            return self._kind == other
+        return super().__eq__(other)
+
+    def __str__(self):
+        return self._kind
+
+    def __repr__(self):
+        return f"<paraview.simple.{self._kind} proxy>"
+
+
+def _slice_type(self, value, inner):
+    if isinstance(value, _ImplicitFunctionProxy):
+        self._props["SliceType"] = value
+    else:
+        self._props["SliceType"] = _ImplicitFunctionProxy(self, "SliceType", str(value))
+
+
 def _clip_type(self, value, inner):
-    kind = str(value)
+    kind = value._kind if isinstance(value, _ImplicitFunctionProxy) else str(value)
+    if not isinstance(value, _ImplicitFunctionProxy):
+        self._props["ClipType"] = _ImplicitFunctionProxy(self, "ClipType", kind)
     fn_ = inner.get("function", {})
     plane = fn_.get("Plane", {"origin": [0.0, 0.0, 0.0], "normal": [1.0, 0.0, 0.0]})
     sphere = fn_.get("Sphere", {"center": [0.0, 0.0, 0.0], "radius": 0.5})
@@ -632,7 +703,7 @@ FILTERS = {
         "UseValueAsOffset": _IGNORE, "GenerateClippedOutput": _IGNORE, "Exact": _IGNORE,
     }),
     "Slice": ("Slice", {
-        "SliceType": _IGNORE,  # paraviz Slice is plane-based
+        "SliceType": _slice_type,
         "Origin": (("origin",), _vec3), "Normal": (("normal",), _vec3),
         "CrinkleSlice": (("crinkle",), _b), "Crinkleslice": (("crinkle",), _b),  # ParaView 6.x spelling
         "SliceOffsetValues": _IGNORE,
@@ -1843,10 +1914,14 @@ _ALIAS_NAMES = [
     "NRRDReader", "NIfTIReader",
 ]
 
+import importlib as _importlib
+servermanager = _importlib.import_module(".servermanager", __package__)
+
 __all__ = (
     sorted(_CLASSES.keys())
     + _ALIAS_NAMES
     + [
+        "servermanager",
         "RenderView", "Layout", "AnimationScene", "TimeKeeper",
         "DisplayProperties", "ColorTransferFunction", "PiecewiseFunction",
         "TransferFunction2D", "ScalarBar",

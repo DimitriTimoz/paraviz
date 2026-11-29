@@ -472,3 +472,26 @@ def test_paraview_full_trace_layout_and_helpers(tmp_path):
     png = str(tmp_path / "trace_out.png")
     SaveScreenshot(png, renderView1)
     assert os.path.getsize(png) > 1000
+
+
+def test_servermanager_star_import_and_slice_type():
+    ns = {}
+    exec("from paraview.simple import *", ns)
+    assert "servermanager" in ns
+
+    w = ns["Wavelet"]()
+    sl = ns["Slice"](Input=w)
+    sl.SliceType.Normal = [-1.0, 0.0, 0.0]
+    sl.SliceType.Origin = [0.5, 0.0, 0.0]
+    assert sl.Normal == pytest.approx([-1.0, 0.0, 0.0])
+    assert sl.Origin == pytest.approx([0.5, 0.0, 0.0])
+
+    fetched = ns["servermanager"].Fetch(sl)
+    assert fetched.GetNumberOfPoints() > 0
+
+    cl = ns["Clip"](Input=w)
+    cl.ClipType.Normal = [0.0, 1.0, 0.0]
+    cl.ClipType = "Sphere"
+    cl.ClipType.Radius = 2.0
+    assert cl.ClipType == "Sphere"
+    assert cl.ClipType.Radius == pytest.approx(2.0)

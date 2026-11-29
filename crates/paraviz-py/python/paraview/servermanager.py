@@ -13,7 +13,6 @@ from ._dataset import (  # noqa: F401
     numpy_to_vtk,
     vtk_to_numpy,
 )
-from .simple import *  # noqa: F401,F403
 from .simple import Fetch  # noqa: F401
 
 __all__ = ["Fetch", "DataObject", "DataArrayView", "FieldDataView", "PointsView", "CellsView",
