@@ -5,6 +5,6 @@ what ParaView scripts use after `Fetch()`. Use a dedicated virtualenv — this
 shadows a real VTK install if both are present.
 """
 
-from . import util  # noqa: F401
+from . import numpy_interface, util  # noqa: F401
 
 __version__ = "9.3.0-paraviz"

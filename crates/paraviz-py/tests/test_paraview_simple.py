@@ -369,3 +369,61 @@ def test_export_html_ab_single_file(tmp_path):
     assert 'id="legendBar"' in html
     assert '"labelA":"Contour"' in html
     assert '"array":"RTData"' in html
+
+
+def test_vtk_numpy_interface_dataset_adapter():
+    import numpy as np
+    import vtk.numpy_interface.dataset_adapter as dsa
+    import vtkmodules.numpy_interface.dataset_adapter as dsa_v9
+
+    assert dsa.WrapDataObject is dsa_v9.WrapDataObject
+
+    w = Wavelet()
+    w.WholeExtent = [-3, 3, -3, 3, -3, 3]
+    w.UpdatePipeline()
+    raw = Fetch(w)
+    wrapped = dsa.WrapDataObject(raw)
+
+    assert isinstance(wrapped, dsa.DataSet)
+    assert isinstance(wrapped, dsa.DataObject)
+    assert wrapped.HasAttributes(0)
+    assert "RTData" in wrapped.PointData.keys()
+
+    arr = wrapped.PointData["RTData"]
+    assert isinstance(arr, dsa.VTKArray)
+    assert isinstance(arr, np.ndarray)
+    assert arr.shape == (raw.GetNumberOfPoints(),)
+    assert hasattr(arr, "VTKObject")
+    assert hasattr(arr, "DataSet")
+    assert arr.VTKObject.GetName() == "RTData"
+    assert wrapped.PointData.GetArray(0).shape == arr.shape
+
+    pts = wrapped.Points
+    assert isinstance(pts, dsa.VTKArray)
+    assert isinstance(pts, np.ndarray)
+    assert pts.shape == (raw.GetNumberOfPoints(), 3)
+
+    with pytest.raises(TypeError):
+        len(wrapped.PointData)
+    with pytest.raises(Exception):
+        dsa.WrapDataObject(w)
+
+
+def test_paraview6_trace_set_and_disable_first_render_camera_reset():
+    _DisableFirstRenderCameraReset()
+    view = GetRenderView()
+    ret = view.Set(
+        ViewSize=[640, 480],
+        Background=[0.1, 0.2, 0.3],
+        CameraPosition=[0.0, 0.0, 10.0],
+    )
+    assert ret is view
+    assert view.ViewSize == [640, 480]
+    assert view.Background == [0.1, 0.2, 0.3]
+
+    w = Wavelet()
+    w.Set(WholeExtent=[-2, 2, -2, 2, -2, 2])
+    assert w.WholeExtent == [-2, 2, -2, 2, -2, 2]
+    rep = Show(w)
+    rep.Set(Representation="Wireframe")
+    assert rep.Representation == "Wireframe"
