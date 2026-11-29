@@ -562,7 +562,7 @@ def test_display_set_color_array_and_scalar_bar(tmp_path):
     state = json.loads(_get_session().save_state_json())
     assert state["settings"]["show_scalar_bar"] is True
     assert state["settings"]["scalar_bar"]["custom_title"] == "RTData (Magnitude)"
-    assert state["settings"]["scalar_bar"]["pos"] == pytest.approx([0.93, 0.9], abs=1e-4)
+    assert state["settings"]["scalar_bar"]["pos"] == pytest.approx([0.93, 0.1], abs=1e-4)
 
     png = str(tmp_path / "scalar_bar.png")
     SaveScreenshot(png, view)

@@ -259,7 +259,7 @@ impl PySession {
             "GenerateNormals" => FilterConfig::GenerateNormals(GenerateNormalsFilter::default()),
             "Elevation" => FilterConfig::Elevation(ElevationFilter::default()),
             "Triangulate" => FilterConfig::Triangulate(TriangulateFilter::default()),
-            "ExtractEdges" => FilterConfig::ExtractEdges(ExtractEdgesFilter::default()),
+            "ExtractEdges" => FilterConfig::ExtractEdges(ExtractEdgesFilter),
             "CleanPolyData" => FilterConfig::CleanPolyData(CleanPolyDataFilter::default()),
             "AppendDatasets" => FilterConfig::AppendDatasets(AppendDatasetsFilter::default()),
             "IntegrateVariables" => {
@@ -471,7 +471,7 @@ impl PySession {
     /// If `t` values span outside `[0, 1]` (ParaView data-space control points),
     /// normalizes them to `[0, 1]` and sets the node's scalar range accordingly.
     fn set_custom_colormap(&mut self, id: u64, rgb_points: Vec<f64>) -> PyResult<()> {
-        if rgb_points.len() % 4 != 0 || rgb_points.is_empty() {
+        if !rgb_points.len().is_multiple_of(4) || rgb_points.is_empty() {
             return Err(PyRuntimeError::new_err(
                 "RGBPoints must be a non-empty flat [t, r, g, b, ...] list",
             ));
@@ -953,8 +953,10 @@ impl PySession {
     }
 
     fn sphere(&mut self, label: &str, radius: f32) -> u64 {
-        let mut s = SphereSource::default();
-        s.radius = radius;
+        let s = SphereSource {
+            radius,
+            ..Default::default()
+        };
         self.inner.add_source(label, s).0
     }
 

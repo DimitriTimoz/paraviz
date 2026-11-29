@@ -1613,6 +1613,7 @@ class ColorTransferFunction:
         sess = _get_session()
         preset = str(preset_name)
         self._preset = preset
+        self._rgb_points = None
         for nid in self._targets():
             sess.set_colormap(nid, preset)
             if rescale_transfer_function:
@@ -1620,7 +1621,9 @@ class ColorTransferFunction:
                     info = _json.loads(sess.data_info_json(nid))
                     for arr in info.get("point_arrays", []) + info.get("cell_arrays", []):
                         if arr["name"] == self._array:
-                            sess.set_scalar_range(nid, arr["range"][0], arr["range"][1])
+                            lo, hi = arr["range"][0], arr["range"][1]
+                            self._scalar_range = (float(lo), float(hi))
+                            sess.set_scalar_range(nid, lo, hi)
                             break
                 except Exception:
                     pass
@@ -1789,7 +1792,9 @@ class ScalarBar:
         pos = None
         if getattr(self, "_custom_pos", False) and self.Position is not None:
             # ParaView Position is bottom-left [0..1]; ScalarBarConfig.pos is top-left [0..1].
-            pos = [float(self.Position[0]), float(1.0 - self.Position[1])]
+            bar_h = 0.12 if horiz else float(getattr(self, "ScalarBarLength", 0.33))
+            top_y = max(0.0, min(0.95, 1.0 - float(self.Position[1]) - bar_h))
+            pos = [float(self.Position[0]), top_y]
         _get_session().set_scalar_bar(
             bool(self.Visibility),
             title=full_title,
