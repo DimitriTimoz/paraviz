@@ -37,7 +37,7 @@ class DataArrayView:
         self._name = name
         self._ncomp = int(num_components)
         self._dtype = dtype
-        self._data = bytes(data)
+        self._data = bytearray(data)
         itemsize = _np.dtype(_NUMPY_DTYPES[dtype]).itemsize
         self._num_tuples = int(num_tuples) if num_tuples is not None else len(self._data) // (itemsize * self._ncomp)
         self._range = list(rng) if rng is not None else None

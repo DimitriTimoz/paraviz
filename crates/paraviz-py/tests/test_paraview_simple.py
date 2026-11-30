@@ -587,3 +587,16 @@ def test_plot_over_line_creates_arc_length():
     assert len(arc) == 21
     assert arc[0] == pytest.approx(0.0, abs=1e-5)
     assert arc[-1] == pytest.approx(10.0, abs=1e-5)
+
+
+def test_fetched_numpy_arrays_are_writable():
+    import numpy as np
+    import vtk.numpy_interface.dataset_adapter as dsa
+    from paraview.simple import Wavelet, Fetch
+
+    w = Wavelet()
+    wrapped = dsa.WrapDataObject(Fetch(w))
+    arr = wrapped.PointData["RTData"]
+    assert arr.flags.writeable
+    out = np.nan_to_num(arr[:], 0.0)
+    assert out.shape == arr.shape
