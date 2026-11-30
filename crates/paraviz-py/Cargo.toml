@@ -2,7 +2,7 @@
 
 [package]
 name = "paraviz-py"
-version = "0.2.14"
+version = "0.2.15"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Python bindings for ParaViz (Rust + WebGPU scientific visualization). Ships a paraview.simple-compatible API via the bundled `paraview` package."
