@@ -2122,7 +2122,10 @@ impl ParaVizApp {
                 .ok()
                 .and_then(|n| n.dataset())
                 .and_then(|ds| ds.as_poly_data())
-                .is_some_and(|pd| pd.point_data.get("ArcLength").is_some());
+                .is_some_and(|pd| {
+                    pd.point_data.get("arc_length").is_some()
+                        || pd.point_data.get("ArcLength").is_some()
+                });
             self.chart_state.mode = if has_arc {
                 ChartMode::XYPlot
             } else {

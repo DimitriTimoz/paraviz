@@ -567,3 +567,23 @@ def test_display_set_color_array_and_scalar_bar(tmp_path):
     png = str(tmp_path / "scalar_bar.png")
     SaveScreenshot(png, view)
     assert os.path.getsize(png) > 1000
+
+
+def test_plot_over_line_creates_arc_length():
+    from paraview.simple import Wavelet, PlotOverLine
+    import paraview.servermanager as sm
+
+    w = Wavelet()
+    line = PlotOverLine(Input=w)
+    line.Point1 = [-5.0, 0.0, 0.0]
+    line.Point2 = [5.0, 0.0, 0.0]
+    line.Resolution = 20
+
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    data = sm.Fetch(line)
+    assert "arc_length" in data.PointData
+    arc = vtk_to_numpy(data.PointData["arc_length"])
+    assert len(arc) == 21
+    assert arc[0] == pytest.approx(0.0, abs=1e-5)
+    assert arc[-1] == pytest.approx(10.0, abs=1e-5)

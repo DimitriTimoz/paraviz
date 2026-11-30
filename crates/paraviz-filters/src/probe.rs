@@ -221,7 +221,7 @@ fn structured_cell_point_lists(dims: [usize; 3]) -> Vec<Vec<usize>> {
 }
 
 /// Samples a volumetric dataset along a line segment `[point1, point2]` into a
-/// [`PolyData`] polyline with `ArcLength`, `vtkValidPointMask`, and all interpolated arrays.
+/// [`PolyData`] polyline with `arc_length`, `vtkValidPointMask`, and all interpolated arrays.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeOverLineFilter {
     pub point1: [f32; 3],
@@ -280,7 +280,7 @@ impl Filter for ProbeOverLineFilter {
             .collect();
 
         let mut pdata = interpolate_field_data_weighted(sampler.field_data(), &weights);
-        pdata.add_array(DataArray::scalars_f32("ArcLength", arc_length));
+        pdata.add_array(DataArray::scalars_f32("arc_length", arc_length));
         pdata.add_array(DataArray::new(
             "vtkValidPointMask",
             1,

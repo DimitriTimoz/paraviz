@@ -58,7 +58,7 @@ pub fn draw_chart_tab(
 
     let has_arc_length = ds
         .as_poly_data()
-        .and_then(|pd| pd.point_data.get("ArcLength"))
+        .and_then(find_arc_length)
         .is_some();
 
     if !has_arc_length && state.mode == ChartMode::XYPlot {
@@ -256,20 +256,28 @@ pub fn draw_chart_tab(
     feedback
 }
 
+fn find_arc_length(pd: &PolyData) -> Option<&DataArray> {
+    pd.point_data
+        .get("arc_length")
+        .or_else(|| pd.point_data.get("ArcLength"))
+}
+
+fn is_arc_length_name(name: &str) -> bool {
+    matches!(name, "arc_length" | "ArcLength")
+}
+
 fn export_xy_csv(pd: &PolyData, path: &Path) -> Result<String, String> {
-    let arc = pd
-        .point_data
-        .get("ArcLength")
-        .ok_or_else(|| "Dataset has no ArcLength array".to_string())?;
+    let arc = find_arc_length(pd)
+        .ok_or_else(|| "Dataset has no arc_length/ArcLength array".to_string())?;
     let n = arc.num_tuples();
     let cols: Vec<&DataArray> = pd
         .point_data
         .arrays()
         .iter()
-        .filter(|a| a.name != "ArcLength" && a.num_tuples() == n)
+        .filter(|a| !is_arc_length_name(&a.name) && a.num_tuples() == n)
         .collect();
 
-    let mut csv = String::from("ArcLength");
+    let mut csv = arc.name.clone();
     for col in &cols {
         csv.push(',');
         csv.push_str(&col.name);
@@ -296,8 +304,8 @@ fn paint_xy_arclength_plot(
     theme: UiTheme,
 ) {
     let pal = palette(theme);
-    let Some(arc_arr) = pd.point_data.get("ArcLength") else {
-        ui.weak("No ArcLength array found.");
+    let Some(arc_arr) = find_arc_length(pd) else {
+        ui.weak("No arc_length/ArcLength array found.");
         return;
     };
     let n = arc_arr.num_tuples();
@@ -312,7 +320,7 @@ fn paint_xy_arclength_plot(
         .arrays()
         .iter()
         .filter(|a| {
-            a.name != "ArcLength" && a.name != "vtkValidPointMask" && a.num_tuples() == n
+            !is_arc_length_name(&a.name) && a.name != "vtkValidPointMask" && a.num_tuples() == n
         })
         .take(CHART_PALETTE.len())
         .enumerate()

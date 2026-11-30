@@ -749,7 +749,7 @@ fn test_cell_point_conversion_and_probe_over_line() {
     assert_eq!(pd.lines.len(), 1);
     let mask = pd.point_data.get("vtkValidPointMask").unwrap();
     let lin = pd.point_data.get("linear").unwrap();
-    let arc = pd.point_data.get("ArcLength").unwrap();
+    let arc = pd.point_data.get("arc_length").unwrap();
     assert_eq!(mask.get_scalar(0) as u8, 0); // x = -3 is outside [-2, 2]
     assert_eq!(mask.get_scalar(30) as u8, 1); // x = 0 is inside
     assert!((arc.get_scalar(60) - 6.0).abs() < 1e-4);
