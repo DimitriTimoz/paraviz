@@ -269,6 +269,17 @@ pub(crate) fn interpolate_array_edges(
     edges: &[(usize, usize, f64)],
 ) -> DataArray {
     let nc = arr.num_components;
+    if let (1, ArrayData::F32(values)) = (nc, &arr.data) {
+        let interpolated = edges
+            .par_iter()
+            .map(|&(a, b, t)| {
+                let va = values[a] as f64;
+                let vb = values[b] as f64;
+                (va + (vb - va) * t) as f32
+            })
+            .collect();
+        return DataArray::new(arr.name.clone(), nc, ArrayData::F32(interpolated));
+    }
     let is_f64 = matches!(arr.data, ArrayData::F64(_));
     if is_f64 {
         let vals: Vec<f64> = edges
@@ -360,7 +371,10 @@ pub(crate) fn interpolate_field_data_weighted(
 
 /// Merges multiple `PolyData` meshes into a single `PolyData`, offsetting vertex indices
 /// and concatenating matching `point_data` and `cell_data` arrays.
-pub(crate) fn merge_polydata(parts: Vec<PolyData>) -> PolyData {
+pub(crate) fn merge_polydata(mut parts: Vec<PolyData>) -> PolyData {
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
+    }
     let refs: Vec<&PolyData> = parts.iter().collect();
     merge_polydata_refs(&refs)
 }

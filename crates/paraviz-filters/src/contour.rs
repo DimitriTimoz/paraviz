@@ -2,12 +2,12 @@
 //! for structured grids and Marching Tetrahedra for unstructured grids.
 
 use crate::util::{
-    canonical_edge_key, deduplicate_edge_triangles, interpolate_field_data_edges, merge_polydata,
-    EdgeTri, EdgeVertex, GridPoints,
+    EdgeTri, GridPoints, canonical_edge_key, deduplicate_edge_triangles,
+    interpolate_field_data_edges, merge_polydata,
 };
 use glam::Vec3;
 use paraviz_core::{
-    DataArray, DataSet, FieldData, Filter, PipelineError, PolyData, UnstructuredGrid,
+    ArrayData, DataArray, DataSet, FieldData, Filter, PipelineError, PolyData, UnstructuredGrid,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -188,34 +188,6 @@ pub(crate) fn interp_edge(
     interp_edge_pos(pts[ia], pts[ib], va, vb, iso)
 }
 
-/// `(dx, dy, dz)` offsets of the 8 cube corners in Marching Cubes order.
-const CUBE_CORNER_OFFSETS: [(usize, usize, usize); 8] = [
-    (0, 0, 0),
-    (1, 0, 0),
-    (1, 1, 0),
-    (0, 1, 0),
-    (0, 0, 1),
-    (1, 0, 1),
-    (1, 1, 1),
-    (0, 1, 1),
-];
-
-/// Edge-to-corner-vertex pairs for standard Marching Cubes.
-const CUBE_EDGE_CORNERS: [(usize, usize); 12] = [
-    (0, 1),
-    (1, 2),
-    (2, 3),
-    (3, 0),
-    (4, 5),
-    (5, 6),
-    (6, 7),
-    (7, 4),
-    (0, 4),
-    (1, 5),
-    (2, 6),
-    (3, 7),
-];
-
 fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), PipelineError> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         Err(PipelineError::Cancelled)
@@ -237,109 +209,60 @@ fn contour_structured(
 ) -> Result<PolyData, PipelineError> {
     let arr = resolve_scalar_array(point_data, field_name)?;
     let [nx, ny, nz] = dims;
-    if nx < 2 || ny < 2 || nz < 2 || points.is_empty() {
+    if nx < 2 || ny < 2 || nz < 2 {
         return Ok(PolyData::new());
     }
 
-    let n_pts = nx * ny * nz;
-    let scalars: Vec<f64> = (0..n_pts)
-        .into_par_iter()
-        .map(|i| arr.get_magnitude(i))
-        .collect();
-    let cx = nx - 1;
-    let cy = ny - 1;
-    let cz = nz - 1;
-    let total_cells = cx * cy * cz;
-
+    let n_pts = dims.into_iter().try_fold(1usize, usize::checked_mul);
+    let Some(n_pts) = n_pts.filter(|&count| {
+        points.len() == count
+            && point_data.arrays().iter().all(|array| {
+                array.num_components > 0 && array.num_tuples() >= count
+            })
+    }) else {
+        return Err(PipelineError::ExecutionFailed(
+            "Contour grid dimensions and point fields are inconsistent".into(),
+        ));
+    };
+    let magnitudes = match (&arr.data, arr.num_components) {
+        (ArrayData::F32(_) | ArrayData::F64(_), 1) => Vec::new(),
+        _ => (0..n_pts)
+            .into_par_iter()
+            .map(|i| arr.get_magnitude(i))
+            .collect(),
+    };
     let mut iso_parts = Vec::with_capacity(iso_values.len());
     for &iso in iso_values {
         check_cancelled(cancel)?;
-        let tiles: Vec<Vec<EdgeTri>> = (0..total_cells.div_ceil(CELL_TILE))
-            .into_par_iter()
-            .map(|tile| {
-                let mut local = Vec::new();
-                if check_cancelled(cancel).is_err() {
-                    return local;
-                }
-                let start = tile * CELL_TILE;
-                for cell_idx in start..(start + CELL_TILE).min(total_cells) {
-                    let k = cell_idx / (cx * cy);
-                    let rem = cell_idx % (cx * cy);
-                    let j = rem / cx;
-                    let i = rem % cx;
-
-                    let p_idx =
-                        |ii: usize, jj: usize, kk: usize| -> usize { ii + nx * (jj + ny * kk) };
-
-                    let corners = [
-                        p_idx(i, j, k),
-                        p_idx(i + 1, j, k),
-                        p_idx(i + 1, j + 1, k),
-                        p_idx(i, j + 1, k),
-                        p_idx(i, j, k + 1),
-                        p_idx(i + 1, j, k + 1),
-                        p_idx(i + 1, j + 1, k + 1),
-                        p_idx(i, j + 1, k + 1),
-                    ];
-
-                    let vals = [
-                        scalars[corners[0]],
-                        scalars[corners[1]],
-                        scalars[corners[2]],
-                        scalars[corners[3]],
-                        scalars[corners[4]],
-                        scalars[corners[5]],
-                        scalars[corners[6]],
-                        scalars[corners[7]],
-                    ];
-
-                    let mut cube_index = 0usize;
-                    for (bit, &v) in vals.iter().enumerate() {
-                        if v < iso {
-                            cube_index |= 1 << bit;
-                        }
-                    }
-
-                    let edge_mask = EDGE_TABLE[cube_index];
-                    if edge_mask == 0 {
-                        continue;
-                    }
-
-                    let mut vert_list: [EdgeVertex; 12] = [(0, [0.0; 3], (0, 0, 0.0)); 12];
-                    for (e, &(c0, c1)) in CUBE_EDGE_CORNERS.iter().enumerate() {
-                        if (edge_mask & (1 << e)) != 0 {
-                            let ia = corners[c0];
-                            let ib = corners[c1];
-                            let o0 = CUBE_CORNER_OFFSETS[c0];
-                            let o1 = CUBE_CORNER_OFFSETS[c1];
-                            let pa = points.at_ijk(i + o0.0, j + o0.1, k + o0.2);
-                            let pb = points.at_ijk(i + o1.0, j + o1.1, k + o1.2);
-                            let (t, pos) = interp_edge_pos(pa, pb, vals[c0], vals[c1], iso);
-                            let key = canonical_edge_key(ia as u32, ib as u32);
-                            vert_list[e] = (key, pos, (ia, ib, t));
-                        }
-                    }
-
-                    let tri_row = &TRI_TABLE[cube_index];
-                    let mut t_idx = 0;
-                    while t_idx + 2 < 16 && tri_row[t_idx] != -1 {
-                        let e0 = tri_row[t_idx] as usize;
-                        let e1 = tri_row[t_idx + 1] as usize;
-                        let e2 = tri_row[t_idx + 2] as usize;
-                        local.push([vert_list[e0], vert_list[e1], vert_list[e2]]);
-                        t_idx += 3;
-                    }
-                }
-                local
-            })
-            .collect();
-        check_cancelled(cancel)?;
-        let raw_tris = tiles.into_iter().flatten().collect();
-
-        let (pts, edges, tris) = deduplicate_edge_triangles(raw_tris, merge_vertices);
-        let pdata = interpolate_field_data_edges(point_data, &edges);
-        let mut pd = PolyData::from_triangles(pts, tris);
-        pd.point_data = pdata;
+        let pd = match (&arr.data, arr.num_components) {
+            (ArrayData::F32(values), 1) => contour_grid(
+                dims,
+                points,
+                point_data,
+                values,
+                iso,
+                merge_vertices,
+                cancel,
+            )?,
+            (ArrayData::F64(values), 1) => contour_grid(
+                dims,
+                points,
+                point_data,
+                values,
+                iso,
+                merge_vertices,
+                cancel,
+            )?,
+            _ => contour_grid(
+                dims,
+                points,
+                point_data,
+                &magnitudes,
+                iso,
+                merge_vertices,
+                cancel,
+            )?,
+        };
         iso_parts.push(pd);
     }
 
@@ -347,6 +270,153 @@ fn contour_structured(
     if compute_normals && !out.polys.is_empty() {
         out.compute_normals();
     }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn contour_grid<T: Copy + Into<f64> + Sync>(
+    [nx, ny, nz]: [usize; 3],
+    points: GridPoints<'_>,
+    point_data: &FieldData,
+    scalars: &[T],
+    iso: f64,
+    merge_vertices: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<PolyData, PipelineError> {
+    let plane = nx * ny;
+    let edge_strides = [1, nx, plane];
+    // An edge is identified by its lower endpoint within the slab and its axis.
+    // The low bit preserves the interpolation direction of the marching cubes table.
+    let edge = |i, j, k, axis, reverse| {
+        2 * (3 * (i + nx * j + plane * k) + axis) + usize::from(reverse)
+    };
+    let edge_offsets = [
+        edge(0, 0, 0, 0, false),
+        edge(1, 0, 0, 1, false),
+        edge(0, 1, 0, 0, true),
+        edge(0, 0, 0, 1, true),
+        edge(0, 0, 1, 0, false),
+        edge(1, 0, 1, 1, false),
+        edge(0, 1, 1, 0, true),
+        edge(0, 0, 1, 1, true),
+        edge(0, 0, 0, 2, false),
+        edge(1, 0, 0, 2, false),
+        edge(1, 1, 0, 2, false),
+        edge(0, 1, 0, 2, false),
+    ];
+    let slabs: Vec<Vec<[usize; 3]>> = (0..nz - 1)
+        .into_par_iter()
+        .map(|k| {
+            let classify = |index: usize| usize::from(scalars[index].into() < iso);
+            let mut triangles = Vec::new();
+            for j in 0..ny - 1 {
+                if check_cancelled(cancel).is_err() {
+                    break;
+                }
+                let row = j * nx;
+                let start = k * plane + row;
+                let corners = |i| {
+                    let i = start + i;
+                    classify(i)
+                        | (classify(i + nx) << 3)
+                        | (classify(i + plane) << 4)
+                        | (classify(i + plane + nx) << 7)
+                };
+                let mut left = corners(0);
+                for i in 0..nx - 1 {
+                    let right = corners(i + 1);
+                    let case = left | ((right & 0x11) << 1) | ((right & 0x88) >> 1);
+                    left = right;
+                    if case == 0 || case == 255 {
+                        continue;
+                    }
+                    let base = (row + i) * 6;
+                    for tri in TRI_TABLE[case]
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .take_while(|tri| tri[0] >= 0)
+                    {
+                        triangles.push([
+                            base + edge_offsets[tri[0] as usize],
+                            base + edge_offsets[tri[1] as usize],
+                            base + edge_offsets[tri[2] as usize],
+                        ]);
+                    }
+                }
+            }
+            triangles
+        })
+        .collect();
+    check_cancelled(cancel)?;
+
+    let mut out = PolyData::new();
+    let mut edges = Vec::new();
+    let triangle_count = slabs.iter().map(Vec::len).sum();
+    if triangle_count != 0 {
+        out.polys.reserve_exact(triangle_count);
+        // Only two adjacent planes can share vertices with the current slab.
+        let plane_edges = plane * 3;
+        let cache_len = if merge_vertices { plane_edges } else { 0 };
+        let mut lower = vec![u32::MAX; cache_len];
+        let mut upper = vec![u32::MAX; cache_len];
+        for (k, triangles) in slabs.into_iter().enumerate() {
+            check_cancelled(cancel)?;
+            let start = k * plane;
+            for triangle in triangles {
+                let mut indices = [0; 3];
+                for (index, edge) in indices.iter_mut().zip(triangle) {
+                    let key = edge / 2;
+                    let cached = if !merge_vertices {
+                        None
+                    } else if key < plane_edges {
+                        Some(&mut lower[key])
+                    } else {
+                        Some(&mut upper[key - plane_edges])
+                    };
+                    if let Some(&mut value) = cached
+                        && value != u32::MAX
+                    {
+                        *index = value;
+                        continue;
+                    }
+                    let low = start + key / 3;
+                    let high = low + edge_strides[key % 3];
+                    let (a, b) = if edge % 2 == 0 {
+                        (low, high)
+                    } else {
+                        (high, low)
+                    };
+                    let (t, position) = interp_edge_pos(
+                        points.at_linear(a),
+                        points.at_linear(b),
+                        scalars[a].into(),
+                        scalars[b].into(),
+                        iso,
+                    );
+                    *index = u32::try_from(out.points.len())
+                        .ok()
+                        .filter(|&id| id != u32::MAX)
+                        .ok_or_else(|| {
+                            PipelineError::ExecutionFailed(
+                                "Contour exceeds the 32-bit mesh index limit".into(),
+                            )
+                        })?;
+                    if let Some(slot) = cached {
+                        *slot = *index;
+                    }
+                    out.points.push(position);
+                    edges.push((a, b, t));
+                }
+                out.polys.push(indices.to_vec());
+            }
+            if merge_vertices {
+                std::mem::swap(&mut lower, &mut upper);
+                upper.fill(u32::MAX);
+            }
+        }
+    }
+    out.point_data = interpolate_field_data_edges(point_data, &edges);
     Ok(out)
 }
 
@@ -511,6 +581,7 @@ pub(crate) fn contour_tetrahedron_pts(
 }
 
 /// Complete 256-entry Marching Cubes edge intersection bitmask table (Paul Bourke).
+#[cfg(test)]
 const EDGE_TABLE: [u16; 256] = [
     0x0, 0x109, 0x203, 0x30a, 0x406, 0x50f, 0x605, 0x70c,
     0x80c, 0x905, 0xa0f, 0xb06, 0xc0a, 0xd03, 0xe09, 0xf00,
@@ -810,6 +881,52 @@ const TRI_TABLE: [[i8; 16]; 256] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structured_contour_welds_edges_across_slabs() {
+        let dims = [4, 5, 6];
+        for axis in 0..3 {
+            let mut image = paraviz_core::ImageData::new(dims, [0.0; 3], [1.0; 3]);
+            let stride = dims[..axis].iter().product::<usize>();
+            let field = (0..image.num_points())
+                .map(|index| (index / stride % dims[axis]) as f64)
+                .collect();
+            image
+                .point_data
+                .add_array(DataArray::new("axis", 1, ArrayData::F64(field)));
+            let input = DataSet::ImageData(image);
+            let mut filter = ContourFilter::new("axis", vec![1.25]);
+            filter.compute_normals = false;
+            let [u, v] = [dims[(axis + 1) % 3], dims[(axis + 2) % 3]];
+            for merge in [true, false] {
+                filter.merge_vertices = merge;
+                let DataSet::PolyData(output) = filter.apply(&input).unwrap() else {
+                    unreachable!();
+                };
+                assert_eq!(output.polys.len(), 2 * (u - 1) * (v - 1));
+                assert_eq!(
+                    output.points.len(),
+                    if merge { u * v } else { 3 * output.polys.len() }
+                );
+                assert!(output.points.iter().all(|point| point[axis] == 1.25));
+                assert!(
+                    (0..output.points.len()).all(|i| output
+                        .point_data
+                        .get("axis")
+                        .unwrap()
+                        .get_scalar(i)
+                        == 1.25)
+                );
+                assert!(
+                    output
+                        .polys
+                        .iter()
+                        .flatten()
+                        .all(|&id| (id as usize) < output.points.len())
+                );
+            }
+        }
+    }
 
     #[test]
     fn marching_cubes_tables_are_consistent() {
