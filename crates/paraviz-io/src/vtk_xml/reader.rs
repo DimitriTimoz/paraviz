@@ -10,6 +10,14 @@ enum XmlCompressor {
 
 /// Parses VTK XML bytes with `base_dir` for resolving external `.vtm` / `.pvd` references.
 pub fn read_vtk_xml_bytes(bytes: &[u8], base_dir: &Path) -> Result<DataSet> {
+    parse_vtk_xml_bytes(bytes, base_dir, true)
+}
+
+pub(crate) fn read_inline_vtk_xml(bytes: &[u8]) -> Result<DataSet> {
+    parse_vtk_xml_bytes(bytes, Path::new(""), false)
+}
+
+fn parse_vtk_xml_bytes(bytes: &[u8], base_dir: &Path, allow_references: bool) -> Result<DataSet> {
     let extracted = extract_appended_data(bytes);
     let xml_str = std::str::from_utf8(&extracted.xml_bytes)
         .map_err(|e| IoError::Parse(format!("Invalid UTF-8 in VTK XML: {e}")))?;
@@ -34,7 +42,7 @@ pub fn read_vtk_xml_bytes(bytes: &[u8], base_dir: &Path) -> Result<DataSet> {
     let mut sgrid = StructuredGrid::default();
     let mut ugrid = UnstructuredGrid::new();
     let mut multiblock = MultiBlockDataSet::new();
-    let mut pvd_entries: Vec<(f64, PathBuf)> = Vec::new();
+    let mut pvd_entries = Vec::new();
     let mut parallel_pieces: Vec<ParallelPiece> = Vec::new();
 
     let mut section = XmlSection::None;
@@ -100,6 +108,20 @@ pub fn read_vtk_xml_bytes(bytes: &[u8], base_dir: &Path) -> Result<DataSet> {
                                 }
                                 _ => {}
                             }
+                        }
+                        if !allow_references
+                            && !matches!(
+                                file_type.as_str(),
+                                "PolyData"
+                                    | "UnstructuredGrid"
+                                    | "ImageData"
+                                    | "RectilinearGrid"
+                                    | "StructuredGrid"
+                            )
+                        {
+                            return Err(IoError::UnsupportedFormat(
+                                "VTK XML collections require a native project with their companion files".into()
+                            ));
                         }
                     }
                     kind @ ("PolyData" | "UnstructuredGrid" | "ImageData" | "RectilinearGrid" | "StructuredGrid")
@@ -487,14 +509,9 @@ pub fn read_vtk_xml_bytes(bytes: &[u8], base_dir: &Path) -> Result<DataSet> {
         }
         "vtkMultiBlockDataSet" | "MultiBlockDataSet" => Ok(DataSet::MultiBlock(multiblock)),
         "Collection" => {
-            pvd_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut mb = MultiBlockDataSet::new();
-            for (time, fp) in pvd_entries {
-                if !fp.exists() {
-                    return Err(IoError::MissingFile(fp));
-                }
-                let ds = crate::read_dataset(&fp)?;
-                mb.add_block(format!("t={time}"), ds);
+            for frame in group_pvd_frames(pvd_entries) {
+                mb.add_block(format!("t={}", frame.time), frame.load()?);
             }
             Ok(DataSet::MultiBlock(mb))
         }
@@ -990,11 +1007,15 @@ fn handle_dataset_ref(
     base_dir: &Path,
     block_name_stack: &[Option<String>],
     multiblock: &mut MultiBlockDataSet,
-    pvd_entries: &mut Vec<(f64, PathBuf)>,
+    pvd_entries: &mut Vec<PvdPiece>,
 ) -> Result<()> {
+    if file_type == "Collection" {
+        pvd_entries.extend(parse_pvd_piece(e, base_dir)?);
+        return Ok(());
+    }
+
     let mut name = None;
     let mut file = None;
-    let mut timestep = 0.0f64;
     let mut index = None;
 
     for attr in e.attributes() {
@@ -1004,11 +1025,6 @@ fn handle_dataset_ref(
             "name" => name = Some(val.into_owned()),
             "file" => file = Some(val.into_owned()),
             "index" => index = Some(val.into_owned()),
-            "timestep" => {
-                timestep = val
-                    .parse::<f64>()
-                    .map_err(|_| IoError::Parse(format!("Invalid PVD timestep '{val}'")))?;
-            }
             _ => {}
         }
     }
@@ -1038,8 +1054,6 @@ fn handle_dataset_ref(
             ),
         };
         multiblock.add_block(block_label, ds);
-    } else if file_type == "Collection" {
-        pvd_entries.push((timestep, resolved));
     }
     Ok(())
 }

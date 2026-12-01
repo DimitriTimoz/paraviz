@@ -6,17 +6,31 @@ use crate::error::{IoError, Result};
 use crate::limits::{safe_prealloc_capacity, MAX_ALLOC_BYTES};
 use paraviz_core::{ArrayData, DataArray, DataSet, ImageData};
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Cursor, Seek};
 use std::path::Path;
 
 /// Reads a PNG (`.png`) file into a 2D [`ImageData`].
 pub fn read_png(path: impl AsRef<Path>) -> Result<DataSet> {
     let file = File::open(path)?;
-    let decoder = png::Decoder::new(BufReader::new(file));
+    decode_png(BufReader::new(file))
+}
+
+/// Reads a self-contained PNG from memory.
+pub fn read_png_bytes(bytes: &[u8]) -> Result<DataSet> {
+    decode_png(Cursor::new(bytes))
+}
+
+fn decode_png(input: impl BufRead + Seek) -> Result<DataSet> {
+    let mut decoder = png::Decoder::new(input);
+    decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder
         .read_info()
         .map_err(|e| IoError::Parse(format!("Invalid PNG header: {e}")))?;
-    let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
+    let output_size = reader
+        .output_buffer_size()
+        .filter(|&size| size <= MAX_ALLOC_BYTES)
+        .ok_or_else(|| IoError::InvalidData("PNG exceeds the decoded allocation limit".into()))?;
+    let mut buf = vec![0; output_size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| IoError::Parse(format!("Failed to decode PNG frame: {e}")))?;

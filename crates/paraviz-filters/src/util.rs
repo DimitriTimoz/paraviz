@@ -304,7 +304,7 @@ pub(crate) fn interpolate_array_edges(
 /// Interpolates a `FieldData` using arbitrary weighted point tuples per output point.
 pub(crate) fn interpolate_field_data_weighted(
     src: &FieldData,
-    samples: &[Option<Vec<(usize, f64)>>],
+    samples: &[Option<SampleWeights>],
 ) -> FieldData {
     let mut out = FieldData::new();
     for arr in src.arrays() {
@@ -316,7 +316,10 @@ pub(crate) fn interpolate_field_data_weighted(
                 .flat_map_iter(|sample| {
                     let mut acc = vec![0.0f64; nc];
                     if let Some(weights) = sample {
-                        for &(idx, w) in weights {
+                        for &(idx, w) in weights.as_slice() {
+                            if w == 0.0 {
+                                continue;
+                            }
                             let base = idx * nc;
                             for (c, slot) in acc.iter_mut().enumerate() {
                                 *slot += arr.data.get_f64(base + c) * w;
@@ -333,7 +336,10 @@ pub(crate) fn interpolate_field_data_weighted(
                 .flat_map_iter(|sample| {
                     let mut acc = vec![0.0f64; nc];
                     if let Some(weights) = sample {
-                        for &(idx, w) in weights {
+                        for &(idx, w) in weights.as_slice() {
+                            if w == 0.0 {
+                                continue;
+                            }
                             let base = idx * nc;
                             for (c, slot) in acc.iter_mut().enumerate() {
                                 *slot += arr.data.get_f64(base + c) * w;
@@ -917,35 +923,88 @@ pub(crate) fn canonical_edge_key(a: u32, b: u32) -> u64 {
 
 /// Spatial locator and point-data sampler supporting `ImageData`, `RectilinearGrid`,
 /// `StructuredGrid`, and `UnstructuredGrid`.
+#[derive(Clone, Copy)]
+pub(crate) enum SampleWeights {
+    Grid([(usize, f64); 8]),
+    Tetrahedron([(usize, f64); 4]),
+}
+
+impl SampleWeights {
+    pub(crate) fn as_slice(&self) -> &[(usize, f64)] {
+        match self {
+            Self::Grid(weights) => weights,
+            Self::Tetrahedron(weights) => weights,
+        }
+    }
+
+    pub(crate) fn component(&self, array: &DataArray, component: usize) -> f64 {
+        self.as_slice()
+            .iter()
+            .filter(|(_, weight)| *weight != 0.0)
+            .map(|&(index, weight)| {
+                array.data.get_f64(index * array.num_components + component) * weight
+            })
+            .sum()
+    }
+}
+
 pub(crate) enum SpatialSampler<'a> {
     Image(&'a ImageData),
     Rectilinear(&'a RectilinearGrid),
     Structured {
         grid: &'a StructuredGrid,
-        accel: TetAccel,
+        accel: TetAccel<'a>,
     },
     Unstructured {
         grid: &'a UnstructuredGrid,
-        accel: TetAccel,
+        accel: TetAccel<'a>,
     },
 }
 
-pub(crate) struct TetAccel {
+pub(crate) struct TetAccel<'a> {
     bounds_min: Vec3,
     inv_cell_size: Vec3,
     dims: [usize; 3],
     buckets: Vec<Vec<usize>>,
     tets: Vec<[u32; 4]>,
-    points: Vec<[f32; 3]>,
+    points: &'a [[f32; 3]],
 }
 
-impl TetAccel {
-    fn from_structured(sg: &StructuredGrid) -> Self {
+const MAX_SPATIAL_TETS: usize = 10_000_000;
+const MAX_SPATIAL_BUCKET_ENTRIES: usize = 32_000_000;
+
+fn spatial_budget() -> PipelineError {
+    PipelineError::ExecutionFailed("Spatial index exceeds its memory budget".into())
+}
+
+fn invalid_spatial_connectivity() -> PipelineError {
+    PipelineError::ExecutionFailed("Invalid connectivity in spatial sampler".into())
+}
+
+impl<'a> TetAccel<'a> {
+    fn from_structured(sg: &'a StructuredGrid) -> Result<Self, PipelineError> {
         let [nx, ny, nz] = sg.dimensions;
+        let point_count = sg
+            .dimensions
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul);
+        if point_count != Some(sg.points.len()) || sg.points.len() > u32::MAX as usize {
+            return Err(PipelineError::ExecutionFailed(
+                "Invalid structured sampler dimensions".into(),
+            ));
+        }
         let mut tets = Vec::new();
         if nx >= 2 && ny >= 2 && nz >= 2 {
-            let hex_tets = CellType::Hexahedron.tetrahedra();
-            tets.reserve((nx - 1) * (ny - 1) * (nz - 1) * 5);
+            let hex_tets = [
+                CellType::Hexahedron.tetrahedra_with_parity(false),
+                CellType::Hexahedron.tetrahedra_with_parity(true),
+            ];
+            let count = ((nx - 1) * (ny - 1) * (nz - 1))
+                .checked_mul(5)
+                .filter(|&count| count <= MAX_SPATIAL_TETS)
+                .ok_or_else(spatial_budget)?;
+            tets.try_reserve_exact(count)
+                .map_err(|_| spatial_budget())?;
             for k in 0..(nz - 1) {
                 for j in 0..(ny - 1) {
                     for i in 0..(nx - 1) {
@@ -959,45 +1018,59 @@ impl TetAccel {
                             sg.point_index(i + 1, j + 1, k + 1) as u32,
                             sg.point_index(i, j + 1, k + 1) as u32,
                         ];
-                        for t in &hex_tets {
+                        for t in &hex_tets[(i + j + k) % 2] {
                             tets.push([c[t[0]], c[t[1]], c[t[2]], c[t[3]]]);
                         }
                     }
                 }
             }
         }
-        Self::build(sg.points.clone(), tets)
+        Self::build(&sg.points, tets)
     }
 
-    fn from_unstructured(ug: &UnstructuredGrid) -> Self {
+    fn from_unstructured(ug: &'a UnstructuredGrid) -> Result<Self, PipelineError> {
         let mut tets = Vec::new();
         for cell_idx in 0..ug.num_cells() {
             let ct = ug.cell_types[cell_idx];
-            let pts = ug.cell_points(cell_idx);
-            for t in ct.tetrahedra() {
-                tets.push([pts[t[0]], pts[t[1]], pts[t[2]], pts[t[3]]]);
+            let pts = ug
+                .offsets
+                .get(cell_idx..cell_idx + 2)
+                .and_then(|offset| ug.connectivity.get(offset[0] as usize..offset[1] as usize))
+                .ok_or_else(invalid_spatial_connectivity)?;
+            let cell_tets = ct.tetrahedra();
+            if tets.len() + cell_tets.len() > MAX_SPATIAL_TETS {
+                return Err(spatial_budget());
+            }
+            for t in cell_tets {
+                if t.iter().any(|&corner| {
+                    pts.get(corner)
+                        .is_none_or(|&index| index as usize >= ug.points.len())
+                }) {
+                    return Err(invalid_spatial_connectivity());
+                }
+                tets.push(t.map(|corner| pts[corner]));
             }
         }
-        Self::build(ug.points.clone(), tets)
+        Self::build(&ug.points, tets)
     }
 
-    fn build(points: Vec<[f32; 3]>, tets: Vec<[u32; 4]>) -> Self {
+    fn build(points: &'a [[f32; 3]], tets: Vec<[u32; 4]>) -> Result<Self, PipelineError> {
         let mut bmin = Vec3::splat(f32::INFINITY);
         let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-        for &p in &points {
+        for &p in points {
             let v = Vec3::from_array(p);
             bmin = bmin.min(v);
             bmax = bmax.max(v);
         }
         if tets.is_empty() || !bmin.is_finite() {
-            return Self {
+            return Ok(Self {
                 bounds_min: Vec3::ZERO,
                 inv_cell_size: Vec3::ZERO,
                 dims: [1, 1, 1],
                 buckets: vec![Vec::new()],
                 tets,
                 points,
-            };
+            });
         }
 
         let extent = (bmax - bmin).max(Vec3::splat(1e-5));
@@ -1010,6 +1083,7 @@ impl TetAccel {
         );
         let mut buckets = vec![Vec::new(); dims[0] * dims[1] * dims[2]];
 
+        let mut entries = 0usize;
         for (tid, tet) in tets.iter().enumerate() {
             let mut tmin = Vec3::splat(f32::INFINITY);
             let mut tmax = Vec3::splat(f32::NEG_INFINITY);
@@ -1031,6 +1105,10 @@ impl TetAccel {
             let k1 = (((tmax.z - bmin.z) * inv_cell_size.z).floor() as isize)
                 .clamp(0, dims[2] as isize - 1) as usize;
 
+            entries += (i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1);
+            if entries > MAX_SPATIAL_BUCKET_ENTRIES {
+                return Err(spatial_budget());
+            }
             for k in k0..=k1 {
                 for j in j0..=j1 {
                     for i in i0..=i1 {
@@ -1040,17 +1118,17 @@ impl TetAccel {
             }
         }
 
-        Self {
+        Ok(Self {
             bounds_min: bmin,
             inv_cell_size,
             dims,
             buckets,
             tets,
             points,
-        }
+        })
     }
 
-    fn locate(&self, pos: Vec3) -> Option<Vec<(usize, f64)>> {
+    fn locate(&self, pos: Vec3) -> Option<SampleWeights> {
         if self.tets.is_empty() {
             return None;
         }
@@ -1071,7 +1149,7 @@ impl TetAccel {
         let iz = (fz.floor() as isize).clamp(0, self.dims[2] as isize - 1) as usize;
 
         let bucket = &self.buckets[ix + self.dims[0] * (iy + self.dims[1] * iz)];
-        let mut best: Option<(f64, Vec<(usize, f64)>)> = None;
+        let mut best: Option<(f64, SampleWeights)> = None;
 
         for &tid in bucket {
             let [a, b, c, d] = self.tets[tid];
@@ -1083,12 +1161,12 @@ impl TetAccel {
             if let Some(w) = barycentric_tet(pos, p0, p1, p2, p3) {
                 let min_w = w.into_iter().fold(f64::INFINITY, f64::min);
                 if min_w >= -1e-5 {
-                    let weights = vec![
+                    let weights = SampleWeights::Tetrahedron([
                         (a as usize, w[0]),
                         (b as usize, w[1]),
                         (c as usize, w[2]),
                         (d as usize, w[3]),
-                    ];
+                    ]);
                     if min_w >= 0.0 {
                         return Some(weights);
                     }
@@ -1127,11 +1205,11 @@ impl<'a> SpatialSampler<'a> {
             DataSet::RectilinearGrid(rg) => Ok(Self::Rectilinear(rg)),
             DataSet::StructuredGrid(sg) => Ok(Self::Structured {
                 grid: sg,
-                accel: TetAccel::from_structured(sg),
+                accel: TetAccel::from_structured(sg)?,
             }),
             DataSet::UnstructuredGrid(ug) => Ok(Self::Unstructured {
                 grid: ug,
-                accel: TetAccel::from_unstructured(ug),
+                accel: TetAccel::from_unstructured(ug)?,
             }),
             _ => Err(PipelineError::ExecutionFailed(format!(
                 "Spatial sampling is not supported on {}",
@@ -1150,32 +1228,16 @@ impl<'a> SpatialSampler<'a> {
     }
 
     /// Locates the sample weights `(point_index, weight)` at world position `pos`.
-    pub(crate) fn sample_weights(&self, pos: Vec3) -> Option<Vec<(usize, f64)>> {
+    pub(crate) fn sample_weights(&self, pos: Vec3) -> Option<SampleWeights> {
+        if !pos.is_finite() {
+            return None;
+        }
         match self {
             Self::Image(img) => sample_image_weights(img, pos),
             Self::Rectilinear(rg) => sample_rectilinear_weights(rg, pos),
             Self::Structured { accel, .. } => accel.locate(pos),
             Self::Unstructured { accel, .. } => accel.locate(pos),
         }
-    }
-
-    /// Samples all point-data arrays at `pos`, returning one `Vec<f64>` tuple per array.
-    pub(crate) fn sample_all_fields(&self, pos: Vec3) -> Option<Vec<Vec<f64>>> {
-        let weights = self.sample_weights(pos)?;
-        let fd = self.field_data();
-        let mut out = Vec::with_capacity(fd.arrays().len());
-        for arr in fd.arrays() {
-            let nc = arr.num_components;
-            let mut tuple = vec![0.0f64; nc];
-            for &(idx, w) in &weights {
-                let base = idx * nc;
-                for (c, slot) in tuple.iter_mut().enumerate().take(nc) {
-                    *slot += arr.data.get_f64(base + c) * w;
-                }
-            }
-            out.push(tuple);
-        }
-        Some(out)
     }
 
     /// Samples a 3D vector array at `pos`.
@@ -1185,7 +1247,10 @@ impl<'a> SpatialSampler<'a> {
         let mut x = 0.0f64;
         let mut y = 0.0f64;
         let mut z = 0.0f64;
-        for (idx, w) in weights {
+        for &(idx, w) in weights.as_slice() {
+            if w == 0.0 {
+                continue;
+            }
             let base = idx * nc;
             x += array.data.get_f64(base) * w;
             if nc > 1 {
@@ -1199,16 +1264,11 @@ impl<'a> SpatialSampler<'a> {
     }
 }
 
-fn trilinear_weights(
-    idx: [usize; 8],
-    tx: f64,
-    ty: f64,
-    tz: f64,
-) -> Vec<(usize, f64)> {
+fn trilinear_weights(idx: [usize; 8], tx: f64, ty: f64, tz: f64) -> SampleWeights {
     let wx0 = 1.0 - tx;
     let wy0 = 1.0 - ty;
     let wz0 = 1.0 - tz;
-    vec![
+    SampleWeights::Grid([
         (idx[0], wx0 * wy0 * wz0),
         (idx[1], tx * wy0 * wz0),
         (idx[2], wx0 * ty * wz0),
@@ -1217,10 +1277,10 @@ fn trilinear_weights(
         (idx[5], tx * wy0 * tz),
         (idx[6], wx0 * ty * tz),
         (idx[7], tx * ty * tz),
-    ]
+    ])
 }
 
-fn sample_image_weights(img: &ImageData, pos: Vec3) -> Option<Vec<(usize, f64)>> {
+fn sample_image_weights(img: &ImageData, pos: Vec3) -> Option<SampleWeights> {
     let [nx, ny, nz] = img.dimensions;
     if nx == 0 || ny == 0 || nz == 0 {
         return None;
@@ -1321,7 +1381,7 @@ fn find_rect_coord(coords: &[f32], val: f32) -> Option<(usize, usize, f64)> {
     Some((i0, i1, t))
 }
 
-fn sample_rectilinear_weights(rg: &RectilinearGrid, pos: Vec3) -> Option<Vec<(usize, f64)>> {
+fn sample_rectilinear_weights(rg: &RectilinearGrid, pos: Vec3) -> Option<SampleWeights> {
     let (i0, i1, tx) = find_rect_coord(&rg.x_coords, pos.x)?;
     let (j0, j1, ty) = find_rect_coord(&rg.y_coords, pos.y)?;
     let (k0, k1, tz) = find_rect_coord(&rg.z_coords, pos.z)?;

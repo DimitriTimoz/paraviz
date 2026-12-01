@@ -63,6 +63,8 @@ Every visible or hidden pipeline node owns an `ActorStyle` (configurable in the 
 
 ---
 
+Each Studio pane owns its color target. Large GPU contours split into regions when the raw output exceeds the device's buffer limit, then join vertices using global grid-edge indices. The input scalar grid must fit one GPU storage binding. Oversized render targets and volume uploads report an error before creating GPU resources.
+
 ## 2. Colormaps (`ColorMap` & `ColorMapPreset`)
 
 ### `ColorMap` Fields

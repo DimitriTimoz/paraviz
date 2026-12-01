@@ -5,6 +5,8 @@
 
 use paraviz_core::{ArrayData, DataArray, DataSet, Filter, MultiBlockDataSet, PipelineError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Generates synthetic time steps (`[start_time .. end_time]`) over a static dataset,
 /// producing a [`MultiBlockDataSet`] with `num_steps` blocks (`step_0`, `step_1`, ...).
@@ -112,63 +114,213 @@ impl Filter for TemporalStatisticsFilter {
         let steps: Vec<&DataSet> = mb.blocks.iter().map(|(_, d)| d).collect();
         self.compute_over_steps(&steps)
     }
+
+    fn uses_time_series(&self) -> bool {
+        true
+    }
+
+    fn apply_time_series(
+        &self,
+        frames: &mut dyn Iterator<Item = Result<Arc<DataSet>, PipelineError>>,
+    ) -> Result<DataSet, PipelineError> {
+        let first = frames.next().transpose()?.ok_or_else(no_frames)?;
+        let mut stats = DatasetStatistics::default();
+        for frame in std::iter::once(Ok(Arc::clone(&first))).chain(frames) {
+            stats.add(&first, frame?.as_ref())?;
+        }
+        let mut result = (*first).clone();
+        stats.write(self, &mut result);
+        Ok(result)
+    }
 }
 
 impl TemporalStatisticsFilter {
     /// Computes temporal statistics over an explicit slice of same-topology datasets.
     pub fn compute_over_steps(&self, steps: &[&DataSet]) -> Result<DataSet, PipelineError> {
-        let Some(first) = steps.first() else {
-            return Err(PipelineError::ExecutionFailed("No time steps provided".into()));
+        let first = steps.first().ok_or_else(no_frames)?;
+        let mut stats = DatasetStatistics::default();
+        for step in steps {
+            stats.add(first, step)?;
+        }
+        let mut result = (*first).clone();
+        stats.write(self, &mut result);
+        Ok(result)
+    }
+}
+
+fn no_frames() -> PipelineError {
+    PipelineError::ExecutionFailed("No time steps provided".into())
+}
+
+fn incompatible_frames() -> PipelineError {
+    PipelineError::ExecutionFailed(
+        "Temporal statistics require matching topology and block identities".into(),
+    )
+}
+
+#[derive(Default)]
+struct DatasetStatistics {
+    points: FieldStatistics,
+    cells: FieldStatistics,
+    blocks: Vec<Self>,
+}
+
+impl DatasetStatistics {
+    fn add(&mut self, reference: &DataSet, frame: &DataSet) -> Result<(), PipelineError> {
+        let same_topology = match (reference, frame) {
+            (DataSet::ImageData(a), DataSet::ImageData(b)) => {
+                a.dimensions == b.dimensions && a.origin == b.origin && a.spacing == b.spacing
+            }
+            (DataSet::RectilinearGrid(a), DataSet::RectilinearGrid(b)) => {
+                a.x_coords == b.x_coords && a.y_coords == b.y_coords && a.z_coords == b.z_coords
+            }
+            (DataSet::StructuredGrid(a), DataSet::StructuredGrid(b)) => {
+                a.dimensions == b.dimensions && a.points.len() == b.points.len()
+            }
+            (DataSet::PolyData(a), DataSet::PolyData(b)) => {
+                a.points.len() == b.points.len()
+                    && a.verts == b.verts
+                    && a.lines == b.lines
+                    && a.polys == b.polys
+                    && a.strips == b.strips
+            }
+            (DataSet::UnstructuredGrid(a), DataSet::UnstructuredGrid(b)) => {
+                a.points.len() == b.points.len()
+                    && a.offsets == b.offsets
+                    && a.connectivity == b.connectivity
+                    && a.cell_types == b.cell_types
+            }
+            (DataSet::MultiBlock(a), DataSet::MultiBlock(b)) => {
+                if a.blocks.len() != b.blocks.len() {
+                    return Err(incompatible_frames());
+                }
+                self.blocks.resize_with(a.blocks.len(), Self::default);
+                if a.blocks
+                    .iter()
+                    .zip(&b.blocks)
+                    .all(|((a, _), (b, _))| a == b)
+                {
+                    for ((stats, (_, reference)), (_, frame)) in
+                        self.blocks.iter_mut().zip(&a.blocks).zip(&b.blocks)
+                    {
+                        stats.add(reference, frame)?;
+                    }
+                } else {
+                    let by_name: BTreeMap<_, _> =
+                        b.blocks.iter().map(|(name, block)| (name, block)).collect();
+                    if by_name.len() != b.blocks.len() {
+                        return Err(incompatible_frames());
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    for (stats, (name, reference)) in self.blocks.iter_mut().zip(&a.blocks) {
+                        if !seen.insert(name) {
+                            return Err(incompatible_frames());
+                        }
+                        stats.add(
+                            reference,
+                            by_name.get(name).ok_or_else(incompatible_frames)?,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+            _ => false,
         };
-        let mut out = (*first).clone();
-        let point_count = first.num_points();
-        let fields: Vec<_> = steps.iter()
-            .filter(|step| step.num_points() == point_count)
-            .filter_map(|step| step.point_data())
-            .collect();
-        let mut seen = std::collections::HashSet::new();
-        let mut new_arrays = Vec::new();
-        for array in fields.iter().flat_map(|field| field.arrays()) {
-            let components = array.num_components;
-            if array.num_tuples() != point_count || !seen.insert(&array.name) {
-                continue;
+        if !same_topology {
+            return Err(incompatible_frames());
+        }
+        if let Some(fields) = frame.point_data() {
+            self.points.add(fields, frame.num_points())?;
+        }
+        if let Some(fields) = frame.cell_data() {
+            self.cells.add(fields, frame.num_cells())?;
+        }
+        Ok(())
+    }
+
+    fn write(self, filter: &TemporalStatisticsFilter, output: &mut DataSet) {
+        if let DataSet::MultiBlock(blocks) = output {
+            for (stats, (_, block)) in self.blocks.into_iter().zip(&mut blocks.blocks) {
+                stats.write(filter, block);
             }
-            let len = array.data.len();
-            let mut stats = vec![RunningStatistics::default(); len];
-            for other in fields.iter().filter_map(|field| field.get(&array.name)) {
-                if other.num_components != components || other.data.len() != len {
-                    continue;
-                }
-                for (i, stat) in stats.iter_mut().enumerate() {
-                    stat.add(other.data.get_f64(i));
-                }
+        } else {
+            if let Some(fields) = output.point_data_mut() {
+                self.points.write(filter, fields);
             }
-            let outputs: [(bool, &str, StatisticValue); 4] = [
-                (self.compute_average, "average", |stat| stat.mean),
-                (self.compute_minimum, "minimum", |stat| stat.min),
-                (self.compute_maximum, "maximum", |stat| stat.max),
-                (self.compute_stddev, "stddev", |stat| (stat.m2 / stat.count as f64).max(0.0).sqrt()),
-            ];
+            if let Some(fields) = output.cell_data_mut() {
+                self.cells.write(filter, fields);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct FieldStatistics {
+    arrays: BTreeMap<String, (usize, Vec<RunningStatistics>)>,
+}
+
+impl FieldStatistics {
+    fn add(
+        &mut self,
+        fields: &paraviz_core::FieldData,
+        tuples: usize,
+    ) -> Result<(), PipelineError> {
+        for array in fields.arrays() {
+            if array.num_tuples() != tuples {
+                return Err(PipelineError::ExecutionFailed(format!(
+                    "Invalid tuple count for temporal array '{}'",
+                    array.name
+                )));
+            }
+            let (components, stats) = self.arrays.entry(array.name.clone()).or_insert_with(|| {
+                (
+                    array.num_components,
+                    vec![RunningStatistics::default(); array.data.len()],
+                )
+            });
+            if *components != array.num_components {
+                return Err(PipelineError::ExecutionFailed(format!(
+                    "Component count changed for temporal array '{}'",
+                    array.name
+                )));
+            }
+            for (i, stats) in stats.iter_mut().enumerate() {
+                stats.add(array.data.get_f64(i));
+            }
+        }
+        Ok(())
+    }
+
+    fn write(self, filter: &TemporalStatisticsFilter, fields: &mut paraviz_core::FieldData) {
+        let outputs: [(bool, &str, StatisticValue); 4] = [
+            (filter.compute_average, "average", |stat| stat.mean),
+            (filter.compute_minimum, "minimum", |stat| stat.min),
+            (filter.compute_maximum, "maximum", |stat| stat.max),
+            (filter.compute_stddev, "stddev", |stat| {
+                (stat.m2 / stat.count as f64).max(0.0).sqrt()
+            }),
+        ];
+        for (name, (components, stats)) in self.arrays {
             for (enabled, suffix, value) in outputs {
                 if enabled {
-                    let values = stats.iter().map(|stat| {
-                        if stat.count == 0 { f32::NAN } else { value(stat) as f32 }
-                    }).collect();
-                    new_arrays.push(DataArray::new(
-                        format!("{}_{suffix}", array.name),
+                    let values = stats
+                        .iter()
+                        .map(|stat| {
+                            if stat.count == 0 {
+                                f32::NAN
+                            } else {
+                                value(stat) as f32
+                            }
+                        })
+                        .collect();
+                    fields.add_array(DataArray::new(
+                        format!("{name}_{suffix}"),
                         components,
                         ArrayData::F32(values),
                     ));
                 }
             }
         }
-
-        if let Some(out_pd) = out.point_data_mut() {
-            for a in new_arrays {
-                out_pd.add_array(a);
-            }
-        }
-        Ok(out)
     }
 }
 

@@ -3,6 +3,7 @@
 use crate::dataset::{BoundingBox, DataSet};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 
 /// Unique handle to a node inside a [`PipelineGraph`].
@@ -24,6 +25,9 @@ pub enum PipelineError {
 
     #[error("Cycle detected in pipeline graph at {0:?}")]
     CycleDetected(NodeId),
+
+    #[error("Pipeline evaluation cancelled")]
+    Cancelled,
 
     #[error("Filter execution failed: {0}")]
     ExecutionFailed(String),
@@ -63,6 +67,34 @@ pub trait Filter: Send + Sync {
 
     /// Executes the filter on the given input dataset.
     fn apply(&self, input: &DataSet) -> Result<DataSet, PipelineError>;
+
+    /// Executes with a cancellation token. Long-running filters may poll it during work.
+    fn apply_cancellable(
+        &self,
+        input: &DataSet,
+        cancel: &AtomicBool,
+    ) -> Result<DataSet, PipelineError> {
+        check_cancelled(Some(cancel))?;
+        let output = self.apply(input)?;
+        check_cancelled(Some(cancel))?;
+        Ok(output)
+    }
+
+    /// Whether this filter consumes the upstream source's advertised time series.
+    fn uses_time_series(&self) -> bool {
+        false
+    }
+
+    /// Consumes evaluated frames in time order. The graph supplies one frame for static inputs.
+    fn apply_time_series(
+        &self,
+        _frames: &mut dyn Iterator<Item = Result<Arc<DataSet>, PipelineError>>,
+    ) -> Result<DataSet, PipelineError> {
+        Err(PipelineError::ExecutionFailed(format!(
+            "Filter '{}' does not process time series",
+            self.name()
+        )))
+    }
 }
 
 /// A transformation algorithm taking multiple input datasets (e.g., `ResampleWithDataset`,
@@ -97,7 +129,7 @@ struct PipelineNodeEntry {
     kind: NodeKind,
     dirty: bool,
     cached_output: Option<Arc<DataSet>>,
-    cached_time: f64,
+    cached_time: Option<f64>,
 }
 
 /// Demand-driven DAG executive with dirty propagation and output caching.
@@ -125,7 +157,7 @@ impl PipelineGraph {
                 kind: NodeKind::Source(source.into()),
                 dirty: true,
                 cached_output: None,
-                cached_time: 0.0,
+                cached_time: None,
             },
         );
         id
@@ -150,7 +182,7 @@ impl PipelineGraph {
                 kind: NodeKind::Filter { filter: filter.into(), input },
                 dirty: true,
                 cached_output: None,
-                cached_time: 0.0,
+                cached_time: None,
             },
         );
         self.dependents.entry(input).or_default().push(id);
@@ -188,7 +220,7 @@ impl PipelineGraph {
                 kind: NodeKind::MultiFilter { filter: filter.into(), inputs },
                 dirty: true,
                 cached_output: None,
-                cached_time: 0.0,
+                cached_time: None,
             },
         );
         Ok(id)
@@ -327,67 +359,100 @@ impl PipelineGraph {
 
     /// Demand-driven execution: evaluates only dirty upstream nodes at `time` and returns cached output.
     pub fn update(&mut self, id: NodeId, time: f64) -> Result<Arc<DataSet>, PipelineError> {
-        let mut visiting = Vec::new();
-        self.update_recursive(id, time, &mut visiting)
+        self.update_recursive(id, time, &mut HashSet::new(), None)
+    }
+
+    /// Evaluates a node with cancellation checked between stages and inside supporting filters.
+    pub fn update_cancellable(
+        &mut self,
+        id: NodeId,
+        time: f64,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<DataSet>, PipelineError> {
+        self.update_recursive(id, time, &mut HashSet::new(), Some(cancel))
     }
 
     fn update_recursive(
         &mut self,
         id: NodeId,
         time: f64,
-        visiting: &mut Vec<NodeId>,
+        visiting: &mut HashSet<NodeId>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Arc<DataSet>, PipelineError> {
-        if visiting.contains(&id) {
+        check_cancelled(cancel)?;
+        let entry = self.nodes.get(&id).ok_or(PipelineError::MissingNode(id))?;
+        if !entry.dirty
+            && entry.cached_time.is_none_or(|cached| cached == time)
+            && let Some(output) = &entry.cached_output
+        {
+            return Ok(Arc::clone(output));
+        }
+        if !visiting.insert(id) {
             return Err(PipelineError::CycleDetected(id));
         }
-        visiting.push(id);
 
-        let (needs_eval, input_ids) = {
-            let entry = self.nodes.get(&id).ok_or(PipelineError::MissingNode(id))?;
-            let time_changed = entry.cached_time != time;
-            let needs_eval = entry.dirty || entry.cached_output.is_none() || time_changed;
-            let input_ids = match &entry.kind {
-                NodeKind::Source(_) => Vec::new(),
-                NodeKind::Filter { input, .. } => vec![*input],
-                NodeKind::MultiFilter { inputs, .. } => inputs.clone(),
-            };
-            (needs_eval, input_ids)
+        let mut cached_time = Some(time);
+        let arc = match entry.kind.clone() {
+            NodeKind::Source(source) => source.execute_arc(time)?,
+            NodeKind::Filter { filter, input } if filter.uses_time_series() => {
+                let mut times = self.source_times(input)?;
+                let result = if times.is_empty() {
+                    let mut frames =
+                        std::iter::once(self.update_recursive(input, time, visiting, cancel));
+                    filter.apply_time_series(&mut frames)?
+                } else {
+                    cached_time = None;
+                    // Evaluate this series independently of the visible frame.
+                    let mut fork = self.fork_upstream(input)?;
+                    let mut frames = times.drain(..).map(|at| match cancel {
+                        Some(cancel) => fork.update_cancellable(input, at, cancel),
+                        None => fork.update(input, at),
+                    });
+                    filter.apply_time_series(&mut frames)?
+                };
+                Arc::new(result)
+            }
+            NodeKind::Filter { filter, input } => {
+                let input = self.update_recursive(input, time, visiting, cancel)?;
+                Arc::new(match cancel {
+                    Some(cancel) => filter.apply_cancellable(&input, cancel)?,
+                    None => filter.apply(&input)?,
+                })
+            }
+            NodeKind::MultiFilter { filter, inputs } => {
+                let upstreams = inputs
+                    .into_iter()
+                    .map(|input| self.update_recursive(input, time, visiting, cancel))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let refs: Vec<_> = upstreams.iter().map(Arc::as_ref).collect();
+                Arc::new(filter.apply_multi(&refs)?)
+            }
         };
+        check_cancelled(cancel)?;
+        let entry = self.nodes.get_mut(&id).unwrap();
+        entry.cached_output = Some(Arc::clone(&arc));
+        entry.dirty = false;
+        entry.cached_time = cached_time;
+        visiting.remove(&id);
+        Ok(arc)
+    }
 
-        let mut upstreams = Vec::with_capacity(input_ids.len());
-        for in_id in input_ids {
-            upstreams.push(self.update_recursive(in_id, time, visiting)?);
+    fn source_times(&self, root: NodeId) -> Result<Vec<f64>, PipelineError> {
+        let mut times = Vec::new();
+        for id in self.upstream_nodes(root)? {
+            if let NodeKind::Source(source) = &self.nodes[&id].kind {
+                times.extend(
+                    source
+                        .request_information()
+                        .time_steps
+                        .into_iter()
+                        .filter(|time| time.is_finite()),
+                );
+            }
         }
-
-        let result = if !needs_eval {
-            self.nodes
-                .get(&id)
-                .and_then(|e| e.cached_output.clone())
-                .ok_or(PipelineError::MissingNode(id))?
-        } else {
-            let entry = self.nodes.get(&id).ok_or(PipelineError::MissingNode(id))?;
-            let arc = match &entry.kind {
-                NodeKind::Source(src) => src.execute_arc(time)?,
-                NodeKind::Filter { filter, .. } => {
-                    let input_ds = upstreams
-                        .first()
-                        .ok_or(PipelineError::MissingNode(id))?;
-                    Arc::new(filter.apply(input_ds)?)
-                }
-                NodeKind::MultiFilter { filter, .. } => {
-                    let refs: Vec<&DataSet> = upstreams.iter().map(|a| a.as_ref()).collect();
-                    Arc::new(filter.apply_multi(&refs)?)
-                }
-            };
-            let entry_mut = self.nodes.get_mut(&id).unwrap();
-            entry_mut.cached_output = Some(arc.clone());
-            entry_mut.dirty = false;
-            entry_mut.cached_time = time;
-            arc
-        };
-
-        visiting.pop();
-        Ok(result)
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        Ok(times)
     }
 
     /// Seeds a pre-evaluated output (for example from a background worker) into `id`'s cache
@@ -398,13 +463,17 @@ impl PipelineGraph {
         dataset: Arc<DataSet>,
         time: f64,
     ) -> Result<(), PipelineError> {
+        if !self.nodes.contains_key(&id) {
+            return Err(PipelineError::MissingNode(id));
+        }
+        self.mark_dirty(id);
         let entry = self
             .nodes
             .get_mut(&id)
             .ok_or(PipelineError::MissingNode(id))?;
         entry.cached_output = Some(dataset);
         entry.dirty = false;
-        entry.cached_time = time;
+        entry.cached_time = Some(time);
         Ok(())
     }
 
@@ -441,13 +510,16 @@ impl PipelineGraph {
         let mut fork = Self { next_id: self.next_id, ..Self::default() };
         for id in self.upstream_nodes(root)? {
             let entry = &self.nodes[&id];
-            fork.nodes.insert(id, PipelineNodeEntry {
-                label: entry.label.clone(),
-                kind: entry.kind.clone(),
-                dirty: true,
-                cached_output: None,
-                cached_time: 0.0,
-            });
+            fork.nodes.insert(
+                id,
+                PipelineNodeEntry {
+                    label: entry.label.clone(),
+                    kind: entry.kind.clone(),
+                    dirty: true,
+                    cached_output: None,
+                    cached_time: None,
+                },
+            );
             for input in self.inputs(id) {
                 fork.dependents.entry(input).or_default().push(id);
             }
@@ -476,5 +548,13 @@ impl PipelineGraph {
     /// Returns the last cached output for `id` without triggering evaluation.
     pub fn cached_output(&self, id: NodeId) -> Option<Arc<DataSet>> {
         self.nodes.get(&id).and_then(|e| e.cached_output.clone())
+    }
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), PipelineError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Err(PipelineError::Cancelled)
+    } else {
+        Ok(())
     }
 }

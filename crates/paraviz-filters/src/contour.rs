@@ -11,6 +11,9 @@ use paraviz_core::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const CELL_TILE: usize = 1024;
 
 /// Extracts isosurfaces (contour surfaces) at one or more scalar iso-values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,6 +52,25 @@ impl Filter for ContourFilter {
     }
 
     fn apply(&self, input: &DataSet) -> Result<DataSet, PipelineError> {
+        self.apply_with_cancel(input, None)
+    }
+
+    fn apply_cancellable(
+        &self,
+        input: &DataSet,
+        cancel: &AtomicBool,
+    ) -> Result<DataSet, PipelineError> {
+        self.apply_with_cancel(input, Some(cancel))
+    }
+}
+
+impl ContourFilter {
+    fn apply_with_cancel(
+        &self,
+        input: &DataSet,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<DataSet, PipelineError> {
+        check_cancelled(cancel)?;
         if self.iso_values.is_empty() {
             return Ok(DataSet::PolyData(PolyData::new()));
         }
@@ -61,6 +83,7 @@ impl Filter for ContourFilter {
                 &self.iso_values,
                 self.compute_normals,
                 self.merge_vertices,
+                cancel,
             )?,
             DataSet::RectilinearGrid(rg) => contour_structured(
                 rg.dimensions(),
@@ -70,6 +93,7 @@ impl Filter for ContourFilter {
                 &self.iso_values,
                 self.compute_normals,
                 self.merge_vertices,
+                cancel,
             )?,
             DataSet::StructuredGrid(sg) => contour_structured(
                 sg.dimensions,
@@ -79,6 +103,7 @@ impl Filter for ContourFilter {
                 &self.iso_values,
                 self.compute_normals,
                 self.merge_vertices,
+                cancel,
             )?,
             DataSet::UnstructuredGrid(ug) => contour_unstructured(
                 ug,
@@ -86,12 +111,13 @@ impl Filter for ContourFilter {
                 &self.iso_values,
                 self.compute_normals,
                 self.merge_vertices,
+                cancel,
             )?,
             DataSet::MultiBlock(mb) => {
                 let parts: Vec<PolyData> = mb
                     .blocks
                     .par_iter()
-                    .map(|(_, block)| match self.apply(block)? {
+                    .map(|(_, block)| match self.apply_with_cancel(block, cancel)? {
                         DataSet::PolyData(pd) => Ok(pd),
                         _ => unreachable!(),
                     })
@@ -190,6 +216,15 @@ const CUBE_EDGE_CORNERS: [(usize, usize); 12] = [
     (3, 7),
 ];
 
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), PipelineError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Err(PipelineError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn contour_structured(
     dims: [usize; 3],
     points: GridPoints<'_>,
@@ -198,6 +233,7 @@ fn contour_structured(
     iso_values: &[f64],
     compute_normals: bool,
     merge_vertices: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PolyData, PipelineError> {
     let arr = resolve_scalar_array(point_data, field_name)?;
     let [nx, ny, nz] = dims;
@@ -217,80 +253,88 @@ fn contour_structured(
 
     let mut iso_parts = Vec::with_capacity(iso_values.len());
     for &iso in iso_values {
-        let raw_tris: Vec<EdgeTri> = (0..total_cells)
+        check_cancelled(cancel)?;
+        let tiles: Vec<Vec<EdgeTri>> = (0..total_cells.div_ceil(CELL_TILE))
             .into_par_iter()
-            .flat_map_iter(|cell_idx| {
-                let k = cell_idx / (cx * cy);
-                let rem = cell_idx % (cx * cy);
-                let j = rem / cx;
-                let i = rem % cx;
+            .map(|tile| {
+                let mut local = Vec::new();
+                if check_cancelled(cancel).is_err() {
+                    return local;
+                }
+                let start = tile * CELL_TILE;
+                for cell_idx in start..(start + CELL_TILE).min(total_cells) {
+                    let k = cell_idx / (cx * cy);
+                    let rem = cell_idx % (cx * cy);
+                    let j = rem / cx;
+                    let i = rem % cx;
 
-                let p_idx = |ii: usize, jj: usize, kk: usize| -> usize {
-                    ii + nx * (jj + ny * kk)
-                };
+                    let p_idx =
+                        |ii: usize, jj: usize, kk: usize| -> usize { ii + nx * (jj + ny * kk) };
 
-                let corners = [
-                    p_idx(i, j, k),
-                    p_idx(i + 1, j, k),
-                    p_idx(i + 1, j + 1, k),
-                    p_idx(i, j + 1, k),
-                    p_idx(i, j, k + 1),
-                    p_idx(i + 1, j, k + 1),
-                    p_idx(i + 1, j + 1, k + 1),
-                    p_idx(i, j + 1, k + 1),
-                ];
+                    let corners = [
+                        p_idx(i, j, k),
+                        p_idx(i + 1, j, k),
+                        p_idx(i + 1, j + 1, k),
+                        p_idx(i, j + 1, k),
+                        p_idx(i, j, k + 1),
+                        p_idx(i + 1, j, k + 1),
+                        p_idx(i + 1, j + 1, k + 1),
+                        p_idx(i, j + 1, k + 1),
+                    ];
 
-                let vals = [
-                    scalars[corners[0]],
-                    scalars[corners[1]],
-                    scalars[corners[2]],
-                    scalars[corners[3]],
-                    scalars[corners[4]],
-                    scalars[corners[5]],
-                    scalars[corners[6]],
-                    scalars[corners[7]],
-                ];
+                    let vals = [
+                        scalars[corners[0]],
+                        scalars[corners[1]],
+                        scalars[corners[2]],
+                        scalars[corners[3]],
+                        scalars[corners[4]],
+                        scalars[corners[5]],
+                        scalars[corners[6]],
+                        scalars[corners[7]],
+                    ];
 
-                let mut cube_index = 0usize;
-                for (bit, &v) in vals.iter().enumerate() {
-                    if v < iso {
-                        cube_index |= 1 << bit;
+                    let mut cube_index = 0usize;
+                    for (bit, &v) in vals.iter().enumerate() {
+                        if v < iso {
+                            cube_index |= 1 << bit;
+                        }
                     }
-                }
 
-                let edge_mask = EDGE_TABLE[cube_index];
-                if edge_mask == 0 {
-                    return Vec::new();
-                }
-
-                let mut vert_list: [EdgeVertex; 12] = [(0, [0.0; 3], (0, 0, 0.0)); 12];
-                for (e, &(c0, c1)) in CUBE_EDGE_CORNERS.iter().enumerate() {
-                    if (edge_mask & (1 << e)) != 0 {
-                        let ia = corners[c0];
-                        let ib = corners[c1];
-                        let o0 = CUBE_CORNER_OFFSETS[c0];
-                        let o1 = CUBE_CORNER_OFFSETS[c1];
-                        let pa = points.at_ijk(i + o0.0, j + o0.1, k + o0.2);
-                        let pb = points.at_ijk(i + o1.0, j + o1.1, k + o1.2);
-                        let (t, pos) = interp_edge_pos(pa, pb, vals[c0], vals[c1], iso);
-                        let key = canonical_edge_key(ia as u32, ib as u32);
-                        vert_list[e] = (key, pos, (ia, ib, t));
+                    let edge_mask = EDGE_TABLE[cube_index];
+                    if edge_mask == 0 {
+                        continue;
                     }
-                }
 
-                let tri_row = &TRI_TABLE[cube_index];
-                let mut local = Vec::with_capacity(5);
-                let mut t_idx = 0;
-                while t_idx + 2 < 16 && tri_row[t_idx] != -1 {
-                    let e0 = tri_row[t_idx] as usize;
-                    let e1 = tri_row[t_idx + 1] as usize;
-                    let e2 = tri_row[t_idx + 2] as usize;
-                    local.push([vert_list[e0], vert_list[e1], vert_list[e2]]);
-                    t_idx += 3;
+                    let mut vert_list: [EdgeVertex; 12] = [(0, [0.0; 3], (0, 0, 0.0)); 12];
+                    for (e, &(c0, c1)) in CUBE_EDGE_CORNERS.iter().enumerate() {
+                        if (edge_mask & (1 << e)) != 0 {
+                            let ia = corners[c0];
+                            let ib = corners[c1];
+                            let o0 = CUBE_CORNER_OFFSETS[c0];
+                            let o1 = CUBE_CORNER_OFFSETS[c1];
+                            let pa = points.at_ijk(i + o0.0, j + o0.1, k + o0.2);
+                            let pb = points.at_ijk(i + o1.0, j + o1.1, k + o1.2);
+                            let (t, pos) = interp_edge_pos(pa, pb, vals[c0], vals[c1], iso);
+                            let key = canonical_edge_key(ia as u32, ib as u32);
+                            vert_list[e] = (key, pos, (ia, ib, t));
+                        }
+                    }
+
+                    let tri_row = &TRI_TABLE[cube_index];
+                    let mut t_idx = 0;
+                    while t_idx + 2 < 16 && tri_row[t_idx] != -1 {
+                        let e0 = tri_row[t_idx] as usize;
+                        let e1 = tri_row[t_idx + 1] as usize;
+                        let e2 = tri_row[t_idx + 2] as usize;
+                        local.push([vert_list[e0], vert_list[e1], vert_list[e2]]);
+                        t_idx += 3;
+                    }
                 }
                 local
             })
             .collect();
+        check_cancelled(cancel)?;
+        let raw_tris = tiles.into_iter().flatten().collect();
 
         let (pts, edges, tris) = deduplicate_edge_triangles(raw_tris, merge_vertices);
         let pdata = interpolate_field_data_edges(point_data, &edges);
@@ -312,6 +356,7 @@ fn contour_unstructured(
     iso_values: &[f64],
     compute_normals: bool,
     merge_vertices: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PolyData, PipelineError> {
     let arr = resolve_scalar_array(&ug.point_data, field_name)?;
     let scalars: Vec<f64> = (0..ug.num_points()).map(|i| arr.get_magnitude(i)).collect();
@@ -319,30 +364,39 @@ fn contour_unstructured(
 
     let mut iso_parts = Vec::with_capacity(iso_values.len());
     for &iso in iso_values {
-        let raw_tris: Vec<EdgeTri> = (0..n_cells)
+        check_cancelled(cancel)?;
+        let tiles: Vec<Vec<EdgeTri>> = (0..n_cells.div_ceil(CELL_TILE))
             .into_par_iter()
-            .flat_map_iter(|cell_idx| {
-                let ct = ug.cell_types[cell_idx];
-                let cpts = ug.cell_points(cell_idx);
+            .map(|tile| {
                 let mut local = Vec::new();
-                for tet in ct.tetrahedra() {
-                    let t_verts = [
-                        cpts[tet[0]] as usize,
-                        cpts[tet[1]] as usize,
-                        cpts[tet[2]] as usize,
-                        cpts[tet[3]] as usize,
-                    ];
-                    let t_vals = [
-                        scalars[t_verts[0]],
-                        scalars[t_verts[1]],
-                        scalars[t_verts[2]],
-                        scalars[t_verts[3]],
-                    ];
-                    contour_tetrahedron(&ug.points, t_verts, t_vals, iso, &mut local);
+                if check_cancelled(cancel).is_err() {
+                    return local;
+                }
+                let start = tile * CELL_TILE;
+                for cell_idx in start..(start + CELL_TILE).min(n_cells) {
+                    let ct = ug.cell_types[cell_idx];
+                    let cpts = ug.cell_points(cell_idx);
+                    for tet in ct.tetrahedra() {
+                        let t_verts = [
+                            cpts[tet[0]] as usize,
+                            cpts[tet[1]] as usize,
+                            cpts[tet[2]] as usize,
+                            cpts[tet[3]] as usize,
+                        ];
+                        let t_vals = [
+                            scalars[t_verts[0]],
+                            scalars[t_verts[1]],
+                            scalars[t_verts[2]],
+                            scalars[t_verts[3]],
+                        ];
+                        contour_tetrahedron(&ug.points, t_verts, t_vals, iso, &mut local);
+                    }
                 }
                 local
             })
             .collect();
+        check_cancelled(cancel)?;
+        let raw_tris = tiles.into_iter().flatten().collect();
 
         let (pts, edges, tris) = deduplicate_edge_triangles(raw_tris, merge_vertices);
         let pdata = interpolate_field_data_edges(&ug.point_data, &edges);

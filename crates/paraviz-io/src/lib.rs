@@ -68,7 +68,7 @@ pub use molecular::{
     read_xyz_at_time,
 };
 pub use netcdf_cf::{inspect_netcdf_time_steps, read_netcdf_cf, read_netcdf_cf_at_time};
-pub use nifti::{read_nifti, write_nifti};
+pub use nifti::{read_nifti, read_nifti_dataset, write_nifti, write_nifti_dataset};
 pub use off::{read_off, write_off};
 pub use openfoam::read_openfoam;
 pub use plot3d::read_plot3d;
@@ -454,7 +454,7 @@ pub fn read_dataset_with_reader(
             DatasetReader::Xyz => molecular::read_xyz(path),
             DatasetReader::Pdb => molecular::read_pdb(path),
             DatasetReader::Csv => Ok(DataSet::PolyData(csv::read_csv(path)?)),
-            DatasetReader::Nifti => Ok(DataSet::ImageData(nifti::read_nifti(path)?)),
+            DatasetReader::Nifti => nifti::read_nifti_dataset(path),
             DatasetReader::Nrrd => Ok(DataSet::ImageData(medical_volume::read_nrrd(path)?)),
             DatasetReader::MetaImage => {
                 Ok(DataSet::ImageData(medical_volume::read_metaimage(path)?))
@@ -490,6 +490,38 @@ pub fn read_dataset_with_reader(
 /// Reads a scientific dataset from `path`, auto-detecting the format by extension and magic bytes.
 pub fn read_dataset(path: impl AsRef<Path>) -> Result<DataSet> {
     read_dataset_with_reader(path, DatasetReader::Auto).map(|(ds, _)| ds)
+}
+
+/// Reads a self-contained file from memory. Formats requiring filesystem references
+/// are available through the path-based API.
+pub fn read_dataset_bytes(name: &str, bytes: &[u8]) -> Result<DataSet> {
+    if bytes.len() > limits::MAX_ALLOC_BYTES {
+        return Err(IoError::InvalidData(
+            "In-memory dataset exceeds the input size limit".into(),
+        ));
+    }
+    let text = || std::str::from_utf8(bytes).map_err(|error| IoError::Parse(error.to_string()));
+    let name = name.to_ascii_lowercase();
+    let extension = name.rsplit('.').next().unwrap_or_default();
+    match extension {
+        "vtk" => vtk_legacy::read_vtk_legacy_bytes(bytes),
+        "vtp" | "vtu" | "vti" | "vtr" | "vts" => vtk_xml::read_inline_vtk_xml(bytes),
+        "stl" => mesh::read_stl_bytes(bytes).map(DataSet::PolyData),
+        "obj" => mesh::read_obj_str(text()?).map(DataSet::PolyData),
+        "ply" => mesh::read_ply_bytes(bytes).map(DataSet::PolyData),
+        "csv" | "tsv" => csv::read_csv_str(text()?).map(DataSet::PolyData),
+        "glb" => gltf::read_glb_bytes(bytes),
+        "png" => image2d::read_png_bytes(bytes),
+        "bmp" => image2d::read_bmp_bytes(bytes),
+        "ppm" | "pgm" | "pbm" => image2d::read_pnm_bytes(bytes),
+        "nii" => nifti::read_nifti_dataset_bytes(bytes),
+        "gz" if name.ends_with(".nii.gz") => nifti::read_nifti_dataset_bytes(
+            &limits::decompress_gzip_limited(bytes, limits::MAX_DECOMPRESSED_BYTES)?,
+        ),
+        _ => Err(IoError::UnsupportedFormat(format!(
+            "Use the native application to open '{name}' or its companion files"
+        ))),
+    }
 }
 
 /// Writes `dataset` to `path`, dispatching by file extension.
@@ -564,13 +596,7 @@ pub fn write_dataset(path: impl AsRef<Path>, dataset: &DataSet) -> Result<()> {
         "nii" | "gz" if path.to_string_lossy().to_ascii_lowercase().ends_with(".nii")
             || path.to_string_lossy().to_ascii_lowercase().ends_with(".nii.gz") =>
         {
-            match dataset {
-                DataSet::ImageData(img) => nifti::write_nifti(path, img),
-                other => Err(IoError::UnsupportedFormat(format!(
-                    "NIfTI writer requires ImageData, got {}",
-                    other.type_name()
-                ))),
-            }
+            nifti::write_nifti_dataset(path, dataset)
         }
         "mha" => match dataset {
             DataSet::ImageData(img) => medical_volume::write_metaimage(path, img),
@@ -792,16 +818,14 @@ impl Source for VtkFileSource {
 pub struct PvdSeriesSource {
     path: PathBuf,
     label: String,
-    entries: Vec<(f64, PathBuf)>,
+    entries: Vec<vtk_xml::PvdFrame>,
 }
 
 impl PvdSeriesSource {
     /// Opens a `.pvd` file and indexes its time steps without eagerly loading step datasets.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let content = std::fs::read_to_string(&path)?;
-        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let entries = vtk_xml::parse_pvd_index(&content, base_dir)?;
+        let entries = vtk_xml::read_pvd_index(&path)?;
         let label = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -821,7 +845,7 @@ impl PvdSeriesSource {
 
     /// Returns the indexed time steps in ascending order.
     pub fn time_steps(&self) -> Vec<f64> {
-        self.entries.iter().map(|(t, _)| *t).collect()
+        self.entries.iter().map(|frame| frame.time).collect()
     }
 }
 
@@ -833,22 +857,28 @@ impl Source for PvdSeriesSource {
     fn request_information(&self) -> PipelineInfo {
         PipelineInfo {
             time_steps: self.time_steps(),
-            current_time: self.entries.first().map(|e| e.0).unwrap_or(0.0),
+            current_time: self.entries.first().map(|frame| frame.time).unwrap_or(0.0),
             bounds: None,
         }
     }
 
     fn execute(&self, time: f64) -> std::result::Result<DataSet, PipelineError> {
-        let (_, target_path) = self
-            .entries
-            .iter()
-            .min_by(|a, b| (a.0 - time).abs().total_cmp(&(b.0 - time).abs()))
-            .ok_or_else(|| {
-                PipelineError::ExecutionFailed(format!(
-                    "PVD series '{}' contains no time steps",
-                    self.path.display()
-                ))
-            })?;
-        read_dataset(target_path).map_err(|e| PipelineError::ExecutionFailed(e.to_string()))
+        let next = self.entries.partition_point(|frame| frame.time < time);
+        let frame = [
+            next.checked_sub(1).and_then(|i| self.entries.get(i)),
+            self.entries.get(next),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| (a.time - time).abs().total_cmp(&(b.time - time).abs()))
+        .ok_or_else(|| {
+            PipelineError::ExecutionFailed(format!(
+                "PVD series '{}' contains no time steps",
+                self.path.display()
+            ))
+        })?;
+        frame
+            .load()
+            .map_err(|e| PipelineError::ExecutionFailed(e.to_string()))
     }
 }

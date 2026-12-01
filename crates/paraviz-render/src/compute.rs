@@ -1,12 +1,11 @@
 //! WebGPU Compute Marching Cubes engine (`GpuContourEngine`) extracting watertight
 //! isosurfaces directly on the GPU from [`ImageData`] scalar grids into [`PolyData`].
 
-use crate::fxhash::{FxHashMap, FxHasher};
+use crate::fxhash::FxHashMap;
 use crate::renderer::RenderError;
 use bytemuck::{Pod, Zeroable};
 use paraviz_core::{ArrayData, DataArray, ImageData, PolyData};
-use std::hash::Hasher;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -19,6 +18,8 @@ struct McUniforms {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+    cell_start: [u32; 4],
+    cell_size: [u32; 4],
 }
 
 #[repr(C)]
@@ -38,6 +39,8 @@ struct McUniforms {
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
+    cell_start: vec4<u32>,
+    cell_size: vec4<u32>,
 };
 
 struct GpuMcVertex {
@@ -130,16 +133,12 @@ fn interp_edge_vertex(
 
 @compute @workgroup_size(4, 4, 4)
 fn mc_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let cx = u.dims.x - 1u;
-    let cy = u.dims.y - 1u;
-    let cz = u.dims.z - 1u;
-    if (gid.x >= cx || gid.y >= cy || gid.z >= cz) {
+    if (any(gid >= u.cell_size.xyz)) {
         return;
     }
-
-    let i = gid.x;
-    let j = gid.y;
-    let k = gid.z;
+    let i = gid.x + u.cell_start.x;
+    let j = gid.y + u.cell_start.y;
+    let k = gid.z + u.cell_start.z;
     let iso = u.spacing.w;
 
     let ci = array<u32, 8>(i, i + 1u, i + 1u, i, i, i + 1u, i + 1u, i);
@@ -196,13 +195,26 @@ fn mc_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-struct CachedScalarVolume {
-    dims: [usize; 3],
-    scalar_name: String,
-    array_ptr: usize,
-    array_len: usize,
-    fingerprint: u64,
-    scalar_buf: Arc<wgpu::Buffer>,
+#[derive(Clone, Copy)]
+struct CellRegion {
+    start: [u32; 3],
+    size: [u32; 3],
+}
+
+impl CellRegion {
+    fn split(self) -> Option<[Self; 2]> {
+        let axis = (0..3).max_by_key(|&axis| self.size[axis]).unwrap();
+        let half = self.size[axis] / 2;
+        if half == 0 {
+            return None;
+        }
+        let mut a = self;
+        let mut b = self;
+        a.size[axis] = half;
+        b.start[axis] += half;
+        b.size[axis] -= half;
+        Some([a, b])
+    }
 }
 
 /// GPU Marching Cubes contour engine using a WebGPU compute pipeline.
@@ -213,7 +225,6 @@ pub struct GpuContourEngine {
     pipeline: wgpu::ComputePipeline,
     edge_table_buf: wgpu::Buffer,
     tri_table_buf: wgpu::Buffer,
-    volume_cache: Mutex<Option<CachedScalarVolume>>,
 }
 
 impl GpuContourEngine {
@@ -228,14 +239,15 @@ impl GpuContourEngine {
         }))
         .map_err(|_| RenderError::NoAdapter)?;
 
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("paraviz-compute-device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            experimental_features: Default::default(),
-            memory_hints: Default::default(),
-            trace: Default::default(),
-        }))?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("paraviz-compute-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                experimental_features: Default::default(),
+                memory_hints: Default::default(),
+                trace: Default::default(),
+            }))?;
 
         Ok(Self::from_device(Arc::new(device), Arc::new(queue)))
     }
@@ -348,70 +360,25 @@ impl GpuContourEngine {
             pipeline,
             edge_table_buf,
             tri_table_buf,
-            volume_cache: Mutex::new(None),
         }
     }
 
-    fn get_or_upload_scalar_buffer(
-        &self,
-        dims: [usize; 3],
-        arr: &DataArray,
-    ) -> Arc<wgpu::Buffer> {
-        let (array_ptr, array_len) = array_ptr_and_len(arr);
-        let fingerprint = compute_scalar_fingerprint(arr);
-
-        if let Ok(guard) = self.volume_cache.lock()
-            && let Some(cached) = guard.as_ref()
-            && cached.dims == dims
-            && cached.scalar_name == arr.name
-            && cached.array_ptr == array_ptr
-            && cached.array_len == array_len
-            && cached.fingerprint == fingerprint
-        {
-            return Arc::clone(&cached.scalar_buf);
-        }
-
-        let expected_pts = dims[0] * dims[1] * dims[2];
-        let scalar_buf = if let ArrayData::F32(v) = &arr.data
+    fn upload_scalar_buffer(&self, arr: &DataArray) -> wgpu::Buffer {
+        let converted;
+        let values = if let ArrayData::F32(values) = &arr.data
             && arr.num_components == 1
-            && v.len() == expected_pts
         {
-            Arc::new(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("paraviz-mc-scalars"),
-                        contents: bytemuck::cast_slice(v),
-                        usage: wgpu::BufferUsages::STORAGE,
-                    }),
-            )
+            values
         } else {
-            let mut scalars = arr.to_scalar_f32(None);
-            if scalars.len() < expected_pts {
-                scalars.resize(expected_pts, 0.0);
-            } else if scalars.len() > expected_pts {
-                scalars.truncate(expected_pts);
-            }
-            Arc::new(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("paraviz-mc-scalars"),
-                        contents: bytemuck::cast_slice(&scalars),
-                        usage: wgpu::BufferUsages::STORAGE,
-                    }),
-            )
+            converted = arr.to_scalar_f32(None);
+            &converted
         };
-
-        if let Ok(mut guard) = self.volume_cache.lock() {
-            *guard = Some(CachedScalarVolume {
-                dims,
-                scalar_name: arr.name.clone(),
-                array_ptr,
-                array_len,
-                fingerprint,
-                scalar_buf: Arc::clone(&scalar_buf),
-            });
-        }
-        scalar_buf
+        self.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("paraviz-mc-scalars"),
+                contents: bytemuck::cast_slice(values),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
     }
 
     /// Extracts an isosurface at `iso_value` from `image` (`field_name` or active scalars if empty)
@@ -433,68 +400,129 @@ impl GpuContourEngine {
         } else {
             image.point_data.get(field_name)
         };
-        let Some(arr) = arr else {
-            return Ok(PolyData::new());
-        };
+        let arr = arr
+            .ok_or_else(|| RenderError::Contour(format!("Missing scalar array '{field_name}'")))?;
         let scalar_name = arr.name.clone();
-        let scalar_buf = self.get_or_upload_scalar_buffer(image.dimensions, arr);
+        let limits = self.device.limits();
+        let binding_bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let point_count = [nx, ny, nz]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or_else(|| RenderError::Contour("Grid point count overflow".into()))?;
+        if point_count != arr.num_tuples()
+            || point_count > u32::MAX as usize
+            || point_count as u64 > binding_bytes / 4
+        {
+            return Err(RenderError::Contour(
+                "Invalid scalar count or volume exceeds the GPU storage binding limit".into(),
+            ));
+        }
+        let max_supported =
+            (binding_bytes / (3 * std::mem::size_of::<GpuMcVertex>() as u64)) as u32;
+        if max_supported < 5 {
+            return Err(RenderError::Contour(
+                "GPU storage limit is too small for Marching Cubes".into(),
+            ));
+        }
+        let iso_value = iso_value as f32;
+        if !iso_value.is_finite() {
+            return Err(RenderError::Contour(
+                "Isovalue must be finite in GPU precision".into(),
+            ));
+        }
+        let scalar_buf = self.upload_scalar_buffer(arr);
+        let mut pending = vec![CellRegion {
+            start: [0; 3],
+            size: [(nx - 1) as u32, (ny - 1) as u32, (nz - 1) as u32],
+        }];
+        let mut edge_to_vid = FxHashMap::default();
+        let mut points = Vec::new();
+        let mut normals = Vec::new();
+        let mut out_scalars = Vec::new();
+        let mut tris = Vec::new();
 
-        let cx = (nx - 1) as u32;
-        let cy = (ny - 1) as u32;
-        let cz = (nz - 1) as u32;
-        let total_cells = cx as usize * cy as usize * cz as usize;
-        // Cap initial allocation safely inside WebGPU's 128 MiB storage buffer limit.
-        let initial_cap = (total_cells * 5).clamp(64, 600_000) as u32;
+        let mut weld = |raw: &[GpuMcVertex]| {
+            if points.is_empty() {
+                let vertex_hint = raw.len().div_ceil(6);
+                edge_to_vid.reserve(vertex_hint);
+                points.reserve(vertex_hint);
+                normals.reserve(vertex_hint);
+                out_scalars.reserve(vertex_hint);
+            }
+            tris.reserve(raw.len() / 3);
 
-        let (tri_count, raw_verts) =
-            self.dispatch_and_readback(image, &scalar_buf, iso_value as f32, cx, cy, cz, initial_cap)?;
+            // Global edge keys join adjacent regions without introducing seams.
+            for tri in raw.as_chunks::<3>().0 {
+                let mut idx = [0u32; 3];
+                for (corner, vertex) in tri.iter().enumerate() {
+                    let key = ((vertex.edge_key[0] as u64) << 32) | u64::from(vertex.edge_key[1]);
+                    idx[corner] = *edge_to_vid.entry(key).or_insert_with(|| {
+                        let id = points.len() as u32;
+                        points.push([
+                            vertex.pos_scalar[0],
+                            vertex.pos_scalar[1],
+                            vertex.pos_scalar[2],
+                        ]);
+                        normals.push([vertex.normal_t[0], vertex.normal_t[1], vertex.normal_t[2]]);
+                        out_scalars.push(vertex.pos_scalar[3]);
+                        id
+                    });
+                }
+                if idx[0] != idx[1] && idx[1] != idx[2] && idx[0] != idx[2] {
+                    tris.push(idx);
+                }
+            }
+        };
 
-        let raw_verts = if tri_count > initial_cap {
-            let max_supported = (self.device.limits().max_storage_buffer_binding_size as usize)
-                / (3 * std::mem::size_of::<GpuMcVertex>());
-            let retry_cap = (tri_count as usize).min(max_supported) as u32;
-            let (_, verts) = self.dispatch_and_readback(
+        while let Some(region) = pending.pop() {
+            if region
+                .size
+                .iter()
+                .any(|extent| extent.div_ceil(4) > limits.max_compute_workgroups_per_dimension)
+            {
+                pending.extend(
+                    region.split().ok_or_else(|| {
+                        RenderError::Contour("GPU dispatch limit exceeded".into())
+                    })?,
+                );
+                continue;
+            }
+            let cells = region
+                .size
+                .iter()
+                .map(|&extent| u64::from(extent))
+                .product::<u64>();
+            let initial_cap = (cells * 5).min(u64::from(max_supported.min(600_000))) as u32;
+            let mut capacity = initial_cap;
+            let mut count = self.dispatch_and_readback(
                 image,
                 &scalar_buf,
-                iso_value as f32,
-                cx,
-                cy,
-                cz,
-                retry_cap,
+                iso_value,
+                region,
+                capacity,
+                &mut weld,
             )?;
-            verts
-        } else {
-            raw_verts
-        };
-
-        if raw_verts.is_empty() {
-            return Ok(PolyData::new());
+            if count > capacity && count <= max_supported {
+                capacity = count;
+                count = self.dispatch_and_readback(
+                    image,
+                    &scalar_buf,
+                    iso_value,
+                    region,
+                    capacity,
+                    &mut weld,
+                )?;
+            }
+            if count > capacity {
+                pending.extend(region.split().ok_or_else(|| {
+                    RenderError::Contour("GPU contour exceeded output capacity".into())
+                })?);
+            }
         }
-
-        // Weld vertices by canonical grid edge key using FxHashMap so the output PolyData is a closed 2-manifold.
-        let mut edge_to_vid: FxHashMap<u64, u32> =
-            FxHashMap::with_capacity_and_hasher(raw_verts.len(), Default::default());
-        let mut points: Vec<[f32; 3]> = Vec::with_capacity(raw_verts.len() / 2);
-        let mut normals: Vec<[f32; 3]> = Vec::with_capacity(raw_verts.len() / 2);
-        let mut out_scalars: Vec<f32> = Vec::with_capacity(raw_verts.len() / 2);
-        let mut tris: Vec<[u32; 3]> = Vec::with_capacity(raw_verts.len() / 3);
-
-        for tri in raw_verts.as_chunks::<3>().0 {
-            let mut idx = [0u32; 3];
-            for (k, v) in tri.iter().enumerate() {
-                let key = ((v.edge_key[0] as u64) << 32) | (v.edge_key[1] as u64);
-                let vid = *edge_to_vid.entry(key).or_insert_with(|| {
-                    let id = points.len() as u32;
-                    points.push([v.pos_scalar[0], v.pos_scalar[1], v.pos_scalar[2]]);
-                    normals.push([v.normal_t[0], v.normal_t[1], v.normal_t[2]]);
-                    out_scalars.push(v.pos_scalar[3]);
-                    id
-                });
-                idx[k] = vid;
-            }
-            if idx[0] != idx[1] && idx[1] != idx[2] && idx[2] != idx[0] {
-                tris.push(idx);
-            }
+        if tris.is_empty() {
+            return Ok(PolyData::new());
         }
 
         let mut poly = PolyData::from_triangles(points, tris);
@@ -511,11 +539,10 @@ impl GpuContourEngine {
         image: &ImageData,
         scalar_buf: &wgpu::Buffer,
         iso_value: f32,
-        cx: u32,
-        cy: u32,
-        cz: u32,
+        region: CellRegion,
         max_triangles: u32,
-    ) -> Result<(u32, Vec<GpuMcVertex>), RenderError> {
+        weld: impl FnMut(&[GpuMcVertex]),
+    ) -> Result<u32, RenderError> {
         let uniforms = McUniforms {
             dims: [
                 image.dimensions[0] as u32,
@@ -539,19 +566,25 @@ impl GpuContourEngine {
             _pad0: 0,
             _pad1: 0,
             _pad2: 0,
+            cell_start: [region.start[0], region.start[1], region.start[2], 0],
+            cell_size: [region.size[0], region.size[1], region.size[2], 0],
         };
 
-        let uniform_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("paraviz-mc-uniform"),
-            contents: bytemuck::bytes_of(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let uniform_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("paraviz-mc-uniform"),
+                contents: bytemuck::bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
 
-        let counter_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("paraviz-mc-counter"),
-            contents: bytemuck::bytes_of(&0u32),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
+        let counter_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("paraviz-mc-counter"),
+                contents: bytemuck::bytes_of(&0u32),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
 
         let out_size = (max_triangles as u64) * 3 * (std::mem::size_of::<GpuMcVertex>() as u64);
         let out_verts_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -611,15 +644,16 @@ impl GpuContourEngine {
             });
             cpass.set_pipeline(&self.pipeline);
             cpass.set_bind_group(0, &bind_group, &[]);
-            cpass.dispatch_workgroups(cx.div_ceil(4), cy.div_ceil(4), cz.div_ceil(4));
+            let [x, y, z] = region.size.map(|extent| extent.div_ceil(4));
+            cpass.dispatch_workgroups(x, y, z);
         }
         encoder.copy_buffer_to_buffer(&counter_buf, 0, &counter_staging, 0, 4);
         self.queue.submit(Some(encoder.finish()));
 
-        let tri_count = self.read_u32_buffer(&counter_staging)?;
+        let tri_count = self.with_mapped_buffer::<u32, _>(&counter_staging, |values| values[0])?;
         let actual_tris = tri_count.min(max_triangles);
         if actual_tris == 0 || tri_count > max_triangles {
-            return Ok((tri_count, Vec::new()));
+            return Ok(tri_count);
         }
 
         let read_bytes = (actual_tris as u64) * 3 * (std::mem::size_of::<GpuMcVertex>() as u64);
@@ -638,36 +672,15 @@ impl GpuContourEngine {
         copy_enc.copy_buffer_to_buffer(&out_verts_buf, 0, &verts_staging, 0, read_bytes);
         self.queue.submit(Some(copy_enc.finish()));
 
-        let verts = self.read_vertex_buffer(&verts_staging, actual_tris as usize * 3)?;
-        Ok((tri_count, verts))
+        self.with_mapped_buffer(&verts_staging, weld)?;
+        Ok(tri_count)
     }
 
-    fn read_u32_buffer(&self, staging: &wgpu::Buffer) -> Result<u32, RenderError> {
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| RenderError::DevicePoll(format!("{e:?}")))?;
-        rx.recv()
-            .map_err(|e| RenderError::BufferMap(e.to_string()))?
-            .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
-        let val = *bytemuck::from_bytes::<u32>(&mapped[..4]);
-        drop(mapped);
-        staging.unmap();
-        Ok(val)
-    }
-
-    fn read_vertex_buffer(
+    fn with_mapped_buffer<T: Pod, R>(
         &self,
         staging: &wgpu::Buffer,
-        count: usize,
-    ) -> Result<Vec<GpuMcVertex>, RenderError> {
+        mut use_buffer: impl FnMut(&[T]) -> R,
+    ) -> Result<R, RenderError> {
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -682,46 +695,13 @@ impl GpuContourEngine {
         let mapped = slice
             .get_mapped_range()
             .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
-        let verts: &[GpuMcVertex] = bytemuck::cast_slice(&mapped);
-        let out = verts[..count].to_vec();
+        let result = bytemuck::try_cast_slice(&mapped)
+            .map(&mut use_buffer)
+            .map_err(|error| RenderError::BufferMap(error.to_string()));
         drop(mapped);
         staging.unmap();
-        Ok(out)
+        result
     }
-}
-
-fn array_ptr_and_len(arr: &DataArray) -> (usize, usize) {
-    let ptr = match &arr.data {
-        ArrayData::F32(v) => v.as_ptr() as usize,
-        ArrayData::F64(v) => v.as_ptr() as usize,
-        ArrayData::I8(v) => v.as_ptr() as usize,
-        ArrayData::I16(v) => v.as_ptr() as usize,
-        ArrayData::I32(v) => v.as_ptr() as usize,
-        ArrayData::I64(v) => v.as_ptr() as usize,
-        ArrayData::U8(v) => v.as_ptr() as usize,
-        ArrayData::U16(v) => v.as_ptr() as usize,
-        ArrayData::U32(v) => v.as_ptr() as usize,
-        ArrayData::U64(v) => v.as_ptr() as usize,
-    };
-    (ptr, arr.data.len())
-}
-
-fn compute_scalar_fingerprint(arr: &DataArray) -> u64 {
-    let mut h = FxHasher::default();
-    let len = arr.data.len();
-    h.write_usize(len);
-    h.write_usize(arr.num_components);
-    if len > 0 {
-        let samples = 16usize;
-        let step = (len / samples).max(1);
-        let mut i = 0;
-        while i < len {
-            h.write_u64(arr.data.get_f64(i).to_bits());
-            i += step;
-        }
-        h.write_u64(arr.data.get_f64(len - 1).to_bits());
-    }
-    h.finish()
 }
 
 /// Complete 256-entry Marching Cubes edge intersection bitmask table (Paul Bourke).

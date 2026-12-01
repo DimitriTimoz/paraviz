@@ -40,6 +40,12 @@ pub enum RenderError {
     #[error("Invalid render target dimensions: {width}x{height}")]
     InvalidDimensions { width: u32, height: u32 },
 
+    #[error("GPU resource limit exceeded: {0}")]
+    ResourceLimit(String),
+
+    #[error("GPU contour failed: {0}")]
+    Contour(String),
+
     #[error("Failed to map GPU staging buffer: {0}")]
     BufferMap(String),
 
@@ -63,6 +69,7 @@ pub struct WebGpuRenderer {
     depth_resolve_bgl: wgpu::BindGroupLayout,
     depth_resolve_pipeline: wgpu::RenderPipeline,
     offscreen_targets: Option<RenderTargets>,
+    readback_staging: Option<wgpu::Buffer>,
     external_depth: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
     msaa_targets: Option<MsaaTargets>,
     edl_targets: Option<EdlTargets>,
@@ -448,6 +455,7 @@ impl WebGpuRenderer {
             depth_resolve_bgl,
             depth_resolve_pipeline,
             offscreen_targets: None,
+            readback_staging: None,
             external_depth: None,
             msaa_targets: None,
             edl_targets: None,
@@ -510,7 +518,7 @@ impl WebGpuRenderer {
         width: u32,
         height: u32,
     ) -> Result<&wgpu::TextureView, RenderError> {
-        if width == 0 || height == 0 {
+        if !self.valid_target_dimensions(width, height) {
             return Err(RenderError::InvalidDimensions { width, height });
         }
 
@@ -522,6 +530,8 @@ impl WebGpuRenderer {
             self.offscreen_targets = Some(create_render_targets(&self.device, width, height));
         }
 
+        let active_ids: HashSet<_> = scene.actors.iter().map(|actor| actor.id).collect();
+        self.retain_actor_cache(|id| active_ids.contains(&id));
         let targets = self.offscreen_targets.take().unwrap();
         let res = self.render_into_views(
             scene,
@@ -537,6 +547,12 @@ impl WebGpuRenderer {
         Ok(&self.offscreen_targets.as_ref().unwrap().color_view)
     }
 
+    /// Checks render target dimensions against the active WebGPU device.
+    pub fn valid_target_dimensions(&self, width: u32, height: u32) -> bool {
+        let max = self.device.limits().max_texture_dimension_2d;
+        width > 0 && height > 0 && width <= max && height <= max
+    }
+
     /// Renders `scene` directly into a caller-supplied `TextureView` matching `target_format` from `from_device`.
     pub fn render_to_view(
         &mut self,
@@ -545,7 +561,25 @@ impl WebGpuRenderer {
         width: u32,
         height: u32,
     ) -> Result<(), RenderError> {
-        if width == 0 || height == 0 {
+        self.retain_actor_cache(|id| scene.actors.iter().any(|actor| actor.id == id));
+        self.render_to_view_shared(scene, color_view, width, height)
+    }
+
+    /// Retains geometry shared by live scenes using the same renderer.
+    pub fn retain_actor_cache(&mut self, mut retain: impl FnMut(u64) -> bool) {
+        self.actor_cache.retain(|id, _| retain(*id));
+    }
+
+    /// Renders into a caller-owned view while preserving cached actors from other views.
+    /// Call `retain_actor_cache` when closing a view or deleting actors.
+    pub fn render_to_view_shared(
+        &mut self,
+        scene: &RenderScene,
+        color_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        if !self.valid_target_dimensions(width, height) {
             return Err(RenderError::InvalidDimensions { width, height });
         }
         let need_depth = match &self.external_depth {
@@ -576,21 +610,33 @@ impl WebGpuRenderer {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
-        let _ = self.render_to_texture(scene, width, height)?;
-        let targets = self.offscreen_targets.as_ref().unwrap();
-
+        if !self.valid_target_dimensions(width, height) {
+            return Err(RenderError::InvalidDimensions { width, height });
+        }
         let bytes_per_pixel = 4u32;
         let unpadded_bytes_per_row = width * bytes_per_pixel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-        let buffer_size = (padded_bytes_per_row * height) as u64;
+        let buffer_size = u64::from(padded_bytes_per_row) * u64::from(height);
+        if buffer_size > self.device.limits().max_buffer_size {
+            return Err(RenderError::InvalidDimensions { width, height });
+        }
 
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("paraviz-readback-staging"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let _ = self.render_to_texture(scene, width, height)?;
+        let targets = self.offscreen_targets.as_ref().unwrap();
+        if self
+            .readback_staging
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() < buffer_size)
+        {
+            self.readback_staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("paraviz-readback-staging"),
+                size: buffer_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let staging = self.readback_staging.as_ref().unwrap();
 
         let mut encoder = self
             .device
@@ -605,7 +651,7 @@ impl WebGpuRenderer {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
+                buffer: staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded_bytes_per_row),
@@ -620,7 +666,7 @@ impl WebGpuRenderer {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = staging.slice(..);
+        let slice = staging.slice(..buffer_size);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -780,14 +826,12 @@ impl WebGpuRenderer {
         );
 
         // Sync actor GPU cache & write per-actor uniforms.
-        let active_ids: HashSet<u64> = scene.actors.iter().map(|a| a.id).collect();
-        self.actor_cache.retain(|id, _| active_ids.contains(id));
 
         for actor in &scene.actors {
             if !actor.style.visible {
                 continue;
             }
-            self.sync_actor_cache(actor);
+            self.sync_actor_cache(actor)?;
             let cached = self.actor_cache.get(&actor.id).unwrap();
             let (smin, smax) = resolve_scalar_range(&actor.style, &cached.geometry);
             write_actor_uniforms(
@@ -1304,7 +1348,7 @@ impl WebGpuRenderer {
         Ok(())
     }
 
-    fn sync_actor_cache(&mut self, actor: &SceneActor) {
+    fn sync_actor_cache(&mut self, actor: &SceneActor) -> Result<(), RenderError> {
         let style_hash = actor_style_hash(&actor.style);
         let mut scalar_only_update = false;
         let needs_rebuild = match self.actor_cache.get(&actor.id) {
@@ -1360,12 +1404,13 @@ impl WebGpuRenderer {
                     upload_lut_texture(&self.queue, &cached.tf_texture, &bytes);
                     cached.volume_tf = actor.style.volume_tf.clone();
                 }
-                return;
+                return Ok(());
             }
         }
 
         if needs_rebuild || scalar_only_update {
-            let geometry = build_cached_geometry(&self.device, &self.queue, &actor.dataset, &actor.style);
+            let geometry =
+                build_cached_geometry(&self.device, &self.queue, &actor.dataset, &actor.style)?;
             let lut_texture = create_lut_texture(
                 &self.device,
                 &self.queue,
@@ -1454,7 +1499,7 @@ impl WebGpuRenderer {
                     uniform_bind_group,
                 },
             );
-            return;
+            return Ok(());
         }
 
         // Update LUTs in-place if only colormap or transfer function changed.
@@ -1469,6 +1514,7 @@ impl WebGpuRenderer {
             upload_lut_texture(&self.queue, &cached.tf_texture, &bytes);
             cached.volume_tf = actor.style.volume_tf.clone();
         }
+        Ok(())
     }
 }
 

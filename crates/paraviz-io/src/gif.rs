@@ -19,11 +19,21 @@ pub fn write_animated_gif(
     height: u32,
     delay_cs: u16,
 ) -> Result<()> {
-    let bytes = encode_animated_gif_bytes(frames_rgba, width, height, delay_cs)?;
-    let f = File::create(path)?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&bytes)?;
-    w.flush()?;
+    if frames_rgba.is_empty() {
+        return Err(IoError::InvalidData(
+            "Cannot encode empty GIF frame list".into(),
+        ));
+    }
+    let (_, _, bytes) = frame_layout(width, height)?;
+    if let Some(frame) = frames_rgba.iter().find(|frame| frame.len() != bytes) {
+        return Err(frame_length_error(frame.len(), bytes));
+    }
+    let file = BufWriter::new(File::create(path)?);
+    let mut encoder = GifEncoder::new(file, width, height, delay_cs, frames_rgba.len() > 1)?;
+    for frame in frames_rgba {
+        encoder.write_frame(frame)?;
+    }
+    encoder.finish()?;
     Ok(())
 }
 
@@ -37,82 +47,100 @@ pub fn encode_animated_gif_bytes(
     if frames_rgba.is_empty() {
         return Err(IoError::InvalidData("Cannot encode empty GIF frame list".into()));
     }
-    let w16 = u16::try_from(width)
-        .map_err(|_| IoError::InvalidData("GIF width exceeds 65535".into()))?;
-    let h16 = u16::try_from(height)
-        .map_err(|_| IoError::InvalidData("GIF height exceeds 65535".into()))?;
-    let expected_len = (width as usize) * (height as usize) * 4;
-    for (i, frame) in frames_rgba.iter().enumerate() {
-        if frame.len() != expected_len {
-            return Err(IoError::InvalidData(format!(
-                "GIF frame {i} byte length {} != expected {}",
-                frame.len(),
-                expected_len
-            )));
-        }
-    }
-
-    let palette = build_global_palette();
-    let has_transparency = frames_rgba
-        .iter()
-        .any(|f| f.as_chunks::<4>().0.iter().any(|px| px[3] < 128));
-
-    let mut out = Vec::with_capacity(frames_rgba.len() * (width as usize * height as usize / 4));
-    // Header
-    out.extend_from_slice(b"GIF89a");
-    // Logical Screen Descriptor
-    out.extend_from_slice(&w16.to_le_bytes());
-    out.extend_from_slice(&h16.to_le_bytes());
-    // GCT flag (1) | color res (7 -> 0b111) | sort (0) | GCT size (7 -> 256 colors)
-    out.push(0xF7);
-    out.push(0); // Background color index
-    out.push(0); // Pixel aspect ratio
-
-    // Global Color Table (256 * 3 bytes)
-    for rgb in &palette {
-        out.extend_from_slice(rgb);
-    }
-
-    // Netscape 2.0 Application Extension for infinite looping
-    if frames_rgba.len() > 1 {
-        out.push(0x21);
-        out.push(0xFF);
-        out.push(11);
-        out.extend_from_slice(b"NETSCAPE2.0");
-        out.push(3);
-        out.push(1);
-        out.extend_from_slice(&0u16.to_le_bytes()); // loop count 0 = infinite
-        out.push(0);
-    }
-
-    let disposal = if has_transparency { 2u8 } else { 0u8 };
-    let gce_flags = (disposal << 2) | if has_transparency { 1 } else { 0 };
-
+    let mut encoder = GifEncoder::new(Vec::new(), width, height, delay_cs, frames_rgba.len() > 1)?;
     for frame in frames_rgba {
-        // Graphic Control Extension
-        out.push(0x21);
-        out.push(0xF9);
-        out.push(4);
-        out.push(gce_flags);
-        out.extend_from_slice(&delay_cs.to_le_bytes());
-        out.push(if has_transparency { TRANSPARENT_IDX } else { 0 });
-        out.push(0);
+        encoder.write_frame(frame)?;
+    }
+    encoder.finish()
+}
 
-        // Image Descriptor
-        out.push(0x2C);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&w16.to_le_bytes());
-        out.extend_from_slice(&h16.to_le_bytes());
-        out.push(0); // No local color table, not interlaced
+/// Writes GIF89a frames incrementally, buffering only one quantized and compressed frame.
+pub struct GifEncoder<W> {
+    writer: W,
+    width: u16,
+    height: u16,
+    delay_cs: u16,
+    frame_bytes: usize,
+    frame: Vec<u8>,
+}
 
-        let indices = quantize_frame(frame);
-        write_lzw_image_data(&mut out, 8, &indices);
+impl<W: Write> GifEncoder<W> {
+    /// Writes a header and, if requested, an infinite loop extension.
+    pub fn new(
+        mut writer: W,
+        width: u32,
+        height: u32,
+        delay_cs: u16,
+        looping: bool,
+    ) -> Result<Self> {
+        let (w, h, frame_bytes) = frame_layout(width, height)?;
+        writer.write_all(b"GIF89a")?;
+        writer.write_all(&w.to_le_bytes())?;
+        writer.write_all(&h.to_le_bytes())?;
+        writer.write_all(&[0xF7, TRANSPARENT_IDX, 0])?;
+        for rgb in &build_global_palette() {
+            writer.write_all(rgb)?;
+        }
+        if looping {
+            writer.write_all(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0")?;
+        }
+        Ok(Self {
+            writer,
+            width: w,
+            height: h,
+            delay_cs,
+            frame_bytes,
+            frame: Vec::new(),
+        })
     }
 
-    // GIF Trailer
-    out.push(0x3B);
-    Ok(out)
+    /// Appends a tightly packed RGBA frame.
+    pub fn write_frame(&mut self, rgba: &[u8]) -> Result<()> {
+        if rgba.len() != self.frame_bytes {
+            return Err(frame_length_error(rgba.len(), self.frame_bytes));
+        }
+        let indices = quantize_frame(rgba);
+        // Clear the previous image before drawing the next one, including when
+        // a fully opaque frame precedes a transparent frame.
+        let out = &mut self.frame;
+        out.clear();
+        out.extend_from_slice(&[0x21, 0xF9, 4, (2 << 2) | 1]);
+        out.extend_from_slice(&self.delay_cs.to_le_bytes());
+        out.extend_from_slice(&[TRANSPARENT_IDX, 0, 0x2C, 0, 0, 0, 0]);
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.push(0);
+        write_lzw_image_data(out, 8, &indices);
+        self.writer.write_all(out)?;
+        Ok(())
+    }
+
+    /// Writes the trailer and flushes the underlying writer.
+    pub fn finish(mut self) -> Result<W> {
+        self.writer.write_all(&[0x3B])?;
+        self.writer.flush()?;
+        Ok(self.writer)
+    }
+}
+
+fn frame_layout(width: u32, height: u32) -> Result<(u16, u16, usize)> {
+    let w = u16::try_from(width)
+        .ok()
+        .filter(|&w| w > 0)
+        .ok_or_else(|| IoError::InvalidData("GIF width must be between 1 and 65535".into()))?;
+    let h = u16::try_from(height)
+        .ok()
+        .filter(|&h| h > 0)
+        .ok_or_else(|| IoError::InvalidData("GIF height must be between 1 and 65535".into()))?;
+    let frame_bytes = usize::from(w)
+        .checked_mul(usize::from(h))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| IoError::InvalidData("GIF frame size overflow".into()))?;
+    Ok((w, h, frame_bytes))
+}
+
+fn frame_length_error(actual: usize, expected: usize) -> IoError {
+    IoError::InvalidData(format!("GIF frame byte length {actual} != expected {expected}"))
 }
 
 /// 256-entry palette:

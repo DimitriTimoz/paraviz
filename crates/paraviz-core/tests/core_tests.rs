@@ -142,3 +142,32 @@ fn rejected_input_change_preserves_pipeline() {
     assert_eq!(graph.inputs(join), vec![source]);
     assert!(graph.update(downstream, 0.0).is_ok());
 }
+
+#[test]
+fn replacing_a_seeded_output_invalidates_cached_convergent_branches() {
+    struct ChooseFirst;
+    impl MultiInputFilter for ChooseFirst {
+        fn name(&self) -> &str {
+            "Choose First"
+        }
+        fn apply_multi(&self, inputs: &[&DataSet]) -> std::result::Result<DataSet, PipelineError> {
+            Ok(inputs[0].clone())
+        }
+    }
+
+    let mut graph = PipelineGraph::new();
+    let source = graph.add_source("Source", Box::new(ConstWaveSource { value: 1.0 }));
+    let a = graph.add_filter("A", source, Box::new(ScaleFilter { factor: 2.0 })).unwrap();
+    let b = graph.add_filter("B", source, Box::new(ScaleFilter { factor: 3.0 })).unwrap();
+    let joined = graph.add_multi_filter("Join", vec![a, b], Box::new(ChooseFirst)).unwrap();
+    let value = |data: &DataSet| data.point_data().unwrap().get("S").unwrap().get_scalar(0);
+
+    let cached = graph.update(joined, 0.0).unwrap();
+    assert_eq!(value(&cached), 2.0);
+    assert!(std::sync::Arc::ptr_eq(&cached, &graph.update(joined, 0.0).unwrap()));
+
+    let replacement = ConstWaveSource { value: 4.0 }.execute_arc(0.0).unwrap();
+    graph.seed_cached_output(source, replacement, 0.0).unwrap();
+    assert_eq!(value(&graph.update(joined, 0.0).unwrap()), 8.0);
+    assert_eq!(value(&graph.update(joined, 1.0).unwrap()), 4.0);
+}

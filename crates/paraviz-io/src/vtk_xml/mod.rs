@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 mod reader;
 mod writer;
 
+pub(crate) use reader::read_inline_vtk_xml;
 pub use reader::read_vtk_xml_bytes;
 pub use writer::{write_pvd_series, write_vtk_xml, write_vtk_xml_with_format, write_vtm};
 
@@ -129,63 +130,140 @@ enum XmlSection {
 /// Reads any VTK XML dataset file (`.vtp`, `.vti`, `.vtu`, `.vtr`, `.vts`, `.vtm`, `.pvd`).
 pub fn read_vtk_xml(path: impl AsRef<Path>) -> Result<DataSet> {
     let path = path.as_ref();
-    let bytes = fs::read(path)?;
+    let bytes =
+        crate::limits::read_to_end_limited(fs::File::open(path)?, crate::limits::MAX_ALLOC_BYTES)?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     read_vtk_xml_bytes(&bytes, base_dir)
 }
 
-/// Reads a `.pvd` ParaViewData time-series collection into `(timestep, DataSet)` pairs.
+/// Reads a `.pvd` collection into one dataset per unique timestep.
 pub fn read_pvd_series(path: impl AsRef<Path>) -> Result<Vec<(f64, DataSet)>> {
-    let path = path.as_ref();
-    let content = fs::read_to_string(path)?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let entries = parse_pvd_index(&content, base_dir)?;
-    let mut series = Vec::with_capacity(entries.len());
-    for (time, file_path) in entries {
-        if !file_path.exists() {
-            return Err(IoError::MissingFile(file_path));
-        }
-        let ds = crate::read_dataset(&file_path)?;
-        series.push((time, ds));
-    }
-    Ok(series)
+    read_pvd_index(path.as_ref())?
+        .into_iter()
+        .map(|frame| Ok((frame.time, frame.load()?)))
+        .collect()
 }
 
-/// Parses `.pvd` XML without loading the referenced step files (lightweight metadata).
-pub(crate) fn parse_pvd_index(content: &str, base_dir: &Path) -> Result<Vec<(f64, PathBuf)>> {
-    let mut reader = Reader::from_str(content);
-    reader.config_mut().trim_text(true);
-    let mut entries = Vec::new();
-    loop {
-        match reader.read_event()? {
-            Event::Start(e) | Event::Empty(e) => {
-                if e.name().as_ref() == "DataSet" {
-                    let mut timestep = 0.0f64;
-                    let mut file = None;
-                    for attr in e.attributes() {
-                        let attr = attr?;
-                        let val = attr.normalized_value(XmlVersion::Implicit1_0)?;
-                        match attr.key.as_ref() {
-                            "timestep" => {
-                                timestep = val.parse::<f64>().map_err(|_| {
-                                    IoError::Parse(format!("Invalid PVD timestep '{val}'"))
-                                })?;
-                            }
-                            "file" => file = Some(val.into_owned()),
-                            _ => {}
-                        }
-                    }
-                    if let Some(rel) = file {
-                        let safe_path = crate::limits::resolve_safe_path(base_dir, &rel)?;
-                        entries.push((timestep, safe_path));
-                    }
+#[derive(Debug, Clone)]
+pub(crate) struct PvdFrame {
+    pub(crate) time: f64,
+    pieces: Vec<PvdPiece>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PvdPiece {
+    time: f64,
+    group: String,
+    part: Option<u32>,
+    path: PathBuf,
+}
+
+impl PvdFrame {
+    pub(crate) fn load(&self) -> Result<DataSet> {
+        if let [piece] = self.pieces.as_slice() {
+            return crate::read_dataset(&piece.path);
+        }
+        let mut blocks = MultiBlockDataSet::new();
+        let mut names = std::collections::HashSet::new();
+        for (index, piece) in self.pieces.iter().enumerate() {
+            let part = piece
+                .part
+                .map_or(index.to_string(), |part| part.to_string());
+            let mut label = if piece.group.is_empty() {
+                format!("part_{part}")
+            } else {
+                format!("{}/part_{part}", piece.group)
+            };
+            while !names.insert(label.clone()) {
+                label.push('_');
+            }
+            blocks.add_block(label, crate::read_dataset(&piece.path)?);
+        }
+        Ok(DataSet::MultiBlock(blocks))
+    }
+}
+
+pub(crate) fn parse_pvd_piece(event: &BytesStart<'_>, base_dir: &Path) -> Result<Option<PvdPiece>> {
+    let mut time = 0.0f64;
+    let mut group = String::new();
+    let mut part = None;
+    let mut file = None;
+    for attr in event.attributes() {
+        let attr = attr?;
+        let val = attr.normalized_value(XmlVersion::Implicit1_0)?;
+        match attr.key.as_ref() {
+            "timestep" => {
+                time = val
+                    .parse()
+                    .map_err(|_| IoError::Parse(format!("Invalid PVD timestep '{val}'")))?;
+                if !time.is_finite() {
+                    return Err(IoError::Parse(format!("Invalid PVD timestep '{val}'")));
+                }
+                if time == 0.0 {
+                    time = 0.0;
                 }
             }
-            Event::Eof => break,
+            "group" => group = val.into_owned(),
+            "part" => {
+                part = Some(
+                    val.parse()
+                        .map_err(|_| IoError::Parse(format!("Invalid PVD part '{val}'")))?,
+                );
+            }
+            "file" => file = Some(val.into_owned()),
             _ => {}
         }
     }
-    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-    Ok(entries)
+    file.map(|file| {
+        let path = crate::limits::resolve_safe_path(base_dir, file)?;
+        Ok(PvdPiece {
+            time,
+            group,
+            part,
+            path,
+        })
+    })
+    .transpose()
 }
 
+pub(crate) fn group_pvd_frames(mut pieces: Vec<PvdPiece>) -> Vec<PvdFrame> {
+    pieces.sort_by(|a, b| {
+        a.time
+            .total_cmp(&b.time)
+            .then_with(|| a.group.cmp(&b.group))
+            .then_with(|| a.part.cmp(&b.part))
+    });
+    let mut frames: Vec<PvdFrame> = Vec::new();
+    for piece in pieces {
+        if let Some(frame) = frames.last_mut().filter(|frame| frame.time == piece.time) {
+            frame.pieces.push(piece);
+        } else {
+            frames.push(PvdFrame {
+                time: piece.time,
+                pieces: vec![piece],
+            });
+        }
+    }
+    frames
+}
+
+pub(crate) fn read_pvd_index(path: &Path) -> Result<Vec<PvdFrame>> {
+    let bytes = crate::limits::read_to_end_limited(
+        fs::File::open(path)?,
+        crate::limits::MAX_DECOMPRESSED_BYTES,
+    )?;
+    let content = std::str::from_utf8(&bytes).map_err(|e| IoError::Parse(e.to_string()))?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut reader = Reader::from_str(content);
+    reader.config_mut().trim_text(true);
+    let mut pieces = Vec::new();
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == "DataSet" => {
+                pieces.extend(parse_pvd_piece(&e, base_dir)?);
+            }
+            Event::Eof => return Ok(group_pvd_frames(pieces)),
+            _ => {}
+        }
+    }
+}

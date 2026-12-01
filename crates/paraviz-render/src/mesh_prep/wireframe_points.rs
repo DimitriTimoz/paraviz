@@ -501,32 +501,58 @@ pub fn prepare_volume(dataset: &DataSet, color_by: &ColorBy) -> Option<PreparedV
 
 /// Style-aware variant of [`prepare_volume`] honoring MultiBlock `hidden_blocks`.
 pub fn prepare_volume_with_style(dataset: &DataSet, style: &ActorStyle) -> Option<PreparedVolume> {
-    let img = find_image_data(dataset, style, "")?;
+    prepare_volume_with_limits(dataset, style, u32::MAX as usize, 512 * 1024 * 1024)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn prepare_volume_with_limits(
+    dataset: &DataSet,
+    style: &ActorStyle,
+    dimension_limit: usize,
+    byte_limit: usize,
+) -> Result<Option<PreparedVolume>, crate::RenderError> {
+    let Some(img) = find_image_data(dataset, style, "") else {
+        return Ok(None);
+    };
     let [nx, ny, nz] = img.dimensions;
     if nx == 0 || ny == 0 || nz == 0 {
-        return None;
+        return Ok(None);
     }
-
-    let arr = match &style.color_by {
-        ColorBy::PointScalar { array, .. } => resolve_array(&img.point_data, array),
-        ColorBy::CellScalar { array, .. } => resolve_array(&img.cell_data, array)
-            .or_else(|| img.point_data.active_scalars_array()),
-        ColorBy::Solid(_) => img.point_data.active_scalars_array(),
-    }?;
-
+    let (arr, dims) = match &style.color_by {
+        ColorBy::PointScalar { array, .. } => {
+            (resolve_array(&img.point_data, array), img.dimensions)
+        }
+        ColorBy::CellScalar { array, .. } => (
+            resolve_array(&img.cell_data, array),
+            img.dimensions.map(|dim| (dim - 1).max(1)),
+        ),
+        ColorBy::Solid(_) => (img.point_data.active_scalars_array(), img.dimensions),
+    };
+    let Some(arr) = arr else {
+        return Ok(None);
+    };
     let component = match &style.color_by {
         ColorBy::PointScalar { component, .. } | ColorBy::CellScalar { component, .. } => *component,
         ColorBy::Solid(_) => None,
     };
-
-    let expected_pts = nx * ny * nz;
-    let mut data = arr.to_scalar_f32(component);
-    if data.len() < expected_pts {
-        data.resize(expected_pts, 0.0);
-    } else if data.len() > expected_pts {
-        data.truncate(expected_pts);
+    let points = dims.into_iter().try_fold(1usize, usize::checked_mul);
+    if dims.iter().any(|&axis| axis > dimension_limit)
+        || points
+            .and_then(|points| points.checked_mul(4))
+            .is_none_or(|bytes| bytes > byte_limit)
+    {
+        return Err(crate::RenderError::ResourceLimit(format!(
+            "3D volume {dims:?}"
+        )));
     }
-
+    if points != Some(arr.num_tuples()) {
+        return Err(crate::RenderError::ResourceLimit(format!(
+            "Volume scalar array '{}' does not match the volume dimensions",
+            arr.name
+        )));
+    }
+    let data = arr.to_scalar_f32(component);
     let scalar_range = compute_finite_range(&data).unwrap_or((0.0, 1.0));
     let bb = img.bounds();
     let mut box_min = bb.min.to_array();
@@ -538,13 +564,13 @@ pub fn prepare_volume_with_style(dataset: &DataSet, style: &ActorStyle) -> Optio
         }
     }
 
-    Some(PreparedVolume {
-        dims: [nx as u32, ny as u32, nz as u32],
+    Ok(Some(PreparedVolume {
+        dims: dims.map(|size| size as u32),
         box_min,
         box_max,
         data,
         scalar_range,
-    })
+    }))
 }
 
 fn find_image_data<'a>(

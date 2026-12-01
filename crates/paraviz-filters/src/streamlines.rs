@@ -9,6 +9,7 @@ use paraviz_core::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Numerical ODE integration scheme for streamlines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -149,8 +150,17 @@ impl Filter for StreamTracerFilter {
 
     fn apply(&self, input: &DataSet) -> Result<DataSet, PipelineError> {
         let seed_pts = self.seeds.seed_points();
-        trace_streamlines(input, self, &seed_pts)
+        trace_streamlines(input, self, &seed_pts, None)
     }
+
+    fn apply_cancellable(&self, input: &DataSet, cancel: &AtomicBool) -> Result<DataSet, PipelineError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PipelineError::Cancelled);
+        }
+        let seeds = self.seeds.seed_points();
+        trace_streamlines(input, self, &seeds, Some(cancel))
+    }
+
 }
 
 /// Multi-input streamline tracer (`vtkStreamTracerWithCustomSource` equivalent).
@@ -186,7 +196,7 @@ impl MultiInputFilter for StreamTracerWithCustomSource {
                 "Seed dataset contains no points for StreamTracerWithCustomSource".into(),
             ));
         }
-        trace_streamlines(inputs[0], &self.base, &seeds)
+        trace_streamlines(inputs[0], &self.base, &seeds, None)
     }
 }
 
@@ -228,6 +238,7 @@ fn trace_streamlines(
     input: &DataSet,
     cfg: &StreamTracerFilter,
     seed_pts: &[[f32; 3]],
+    cancel: Option<&AtomicBool>,
 ) -> Result<DataSet, PipelineError> {
     let converted_cow;
     let working = if !has_point_vector_field(input, &cfg.vector_field)
@@ -273,7 +284,7 @@ fn trace_streamlines(
             time: Vec<f32>,
             arc: Vec<f32>,
             speed: Vec<f32>,
-            weights: Vec<Option<Vec<(usize, f64)>>>,
+            weights: Vec<Option<crate::util::SampleWeights>>,
         }
 
         let traces: Vec<TraceResult> = seed_pts
@@ -300,6 +311,9 @@ fn trace_streamlines(
                     let mut h = step_size;
 
                     for _ in 0..cfg.max_steps {
+                        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                            break;
+                        }
                         if cur_arc >= cfg.max_length || cur_speed <= cfg.terminal_speed {
                             break;
                         }
@@ -433,13 +447,16 @@ fn trace_streamlines(
             })
             .collect();
 
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(PipelineError::Cancelled);
+        }
         let total_pts: usize = traces.iter().map(|t| t.points.len()).sum();
         let mut all_points = Vec::with_capacity(total_pts);
         let mut all_lines = Vec::with_capacity(traces.len());
         let mut all_time = Vec::with_capacity(total_pts);
         let mut all_arc = Vec::with_capacity(total_pts);
         let mut all_speed = Vec::with_capacity(total_pts);
-        let mut all_weights: Vec<Option<Vec<(usize, f64)>>> = Vec::with_capacity(total_pts);
+        let mut all_weights: Vec<Option<crate::util::SampleWeights>> = Vec::with_capacity(total_pts);
 
         for t in traces {
             let start = all_points.len() as u32;

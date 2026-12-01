@@ -937,3 +937,46 @@ fn scalar_bar_never_exceeds_half_viewport_width_in_narrow_panes() {
         "scalar bar card too wide in narrow pane: left edge at x={min_x} of w={w}"
     );
 }
+
+#[test]
+fn gpu_contour_uploads_mutations_and_tiles_dense_outputs() {
+    use paraviz_core::ArrayData;
+    let renderer = WebGpuRenderer::new_headless().expect("headless GPU");
+    let engine = GpuContourEngine::from_device(
+        Arc::new(renderer.device().clone()),
+        Arc::new(renderer.queue().clone()),
+    );
+    let mut image = ImageData::new([4; 3], [0.0; 3], [1.0; 3]);
+    image
+        .point_data
+        .set_scalars(DataArray::scalars_f32("v", vec![0.0; 64]));
+    assert_eq!(
+        engine
+            .contour_imagedata(&image, "v", 0.5)
+            .unwrap()
+            .num_cells(),
+        0
+    );
+    if let ArrayData::F32(values) = &mut image.point_data.get_mut("v").unwrap().data {
+        values[21] = 1.0;
+    }
+    assert_eq!(
+        engine
+            .contour_imagedata(&image, "v", 0.5)
+            .unwrap()
+            .num_cells(),
+        8
+    );
+
+    // Eighty cubed exceeds the standard 128 MiB binding with raw triangle vertices.
+    let n = 80usize;
+    let samples = (0..n * n * n)
+        .map(|index| ((index % n + index / n % n + index / n / n) % 2) as f32)
+        .collect();
+    let mut dense = ImageData::new([n; 3], [0.0; 3], [1.0; 3]);
+    dense
+        .point_data
+        .set_scalars(DataArray::scalars_f32("v", samples));
+    let contour = engine.contour_imagedata(&dense, "v", 0.5).unwrap();
+    assert_eq!(contour.num_cells(), 4 * (n - 1).pow(3));
+}

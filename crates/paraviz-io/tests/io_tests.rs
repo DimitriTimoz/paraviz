@@ -2873,3 +2873,41 @@ fn image2d_pnm_and_dicom() {
     assert_eq!(dimg.point_data.get("Scalars").unwrap().get_scalar(3) as u16, 40);
 }
 
+
+#[test]
+fn nifti_preserves_world_coordinates_and_voxel_order() {
+    let mut bytes = vec![0; 352];
+    bytes[0..4].copy_from_slice(&348i32.to_le_bytes());
+    for (index, value) in [3i16, 2, 2, 2].into_iter().enumerate() {
+        let start = 40 + 2 * index;
+        bytes[start..start + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[70..72].copy_from_slice(&16i16.to_le_bytes());
+    bytes[108..112].copy_from_slice(&352.0f32.to_le_bytes());
+    bytes[254..256].copy_from_slice(&1i16.to_le_bytes());
+    for (index, value) in [
+        0.0f32, -1.0, 0.0, 10.0, 1.0, 0.0, 0.0, 20.0, 0.0, 0.0, 1.0, 30.0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = 280 + 4 * index;
+        bytes[start..start + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[344..348].copy_from_slice(b"n+1\0");
+    for value in 0..8 {
+        bytes.extend_from_slice(&(value as f32).to_le_bytes());
+    }
+    let image = paraviz_io::nifti::read_nifti_bytes(&bytes).unwrap();
+    assert_eq!(image.bounds().min.to_array(), [9.0, 20.0, 30.0]);
+    assert_eq!(image.bounds().max.to_array(), [10.0, 21.0, 31.0]);
+    assert_eq!(
+        image.point_data.get("intensity").unwrap().data,
+        ArrayData::F32(vec![2., 0., 3., 1., 6., 4., 7., 5.])
+    );
+
+    bytes[280..284].copy_from_slice(&0.5f32.to_le_bytes());
+    let dataset = paraviz_io::nifti::read_nifti_dataset_bytes(&bytes).unwrap();
+    assert!(matches!(dataset, DataSet::StructuredGrid(_)));
+    assert_eq!(dataset.bounds().max.to_array(), [10.5, 21.0, 31.0]);
+}

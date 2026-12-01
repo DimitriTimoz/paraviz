@@ -605,19 +605,19 @@ Samples any volumetric dataset onto a uniform `ImageData` grid (enabling GPU Vol
 
 | Parameter | Type | Default | Constraints / Notes |
 | --- | --- | --- | --- |
-| `dimensions` | `[usize; 3]` | `[64, 64, 64]` | Sample grid dimensions `[nx, ny, nz]` (clamped `>= 2` per axis) |
+| `dimensions` | `[usize; 3]` | `[64, 64, 64]` | Sample dimensions `[nx, ny, nz]`. A single sample sits at the midpoint. Flat axes use one sample. |
 | `custom_bounds` | `Option<[f64; 6]>` | `None` | Explicit `[xmin, xmax, ymin, ymax, zmin, zmax]`; `None` uses input bounds |
 
-- **Output**: `ImageData` with all resampled `point_data` arrays plus `"vtkValidPointMask"` (`u8`: `1` inside domain, `0` outside).
+- **Output**: `ImageData` with resampled point fields and the `vtkValidPointMask` byte array. A value of 1 marks a valid sample. The sampled arrays and mask have a combined 1 GiB limit.
 
 ---
 
 #### `IntegrateVariablesFilter` (`FilterConfig::IntegrateVariables`)
-Integrates geometry measure (`Length`, `Area`, or `Volume`) and all `point_data`/`cell_data` arrays over the dataset, emitting a single centroid vertex `PolyData`.
+Integrates the highest-dimensional cells across the entire dataset and emits a single centroid vertex with `Count`, `Length`, `Area`, or `Volume`. The filter weights point fields by integration primitive and cell fields by their cell measure. Unsupported cell types return an error.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `divide_cell_data_by_volume` | `bool` | `false` | Divides integrated field sums by total measure (`Length`/`Area`/`Volume`) to compute spatial averages |
+| `divide_cell_data_by_volume` | `bool` | `false` | Divides integrated cell fields by the total measure to compute spatial averages |
 
 ---
 
@@ -631,7 +631,7 @@ Merges `PolyData` inputs into `PolyData`, or mixed/volumetric datasets into `Uns
 ---
 
 #### `TemporalStatisticsFilter` (`FilterConfig::TemporalStatistics`)
-Aggregates vertex statistics across every block/time step of a `MultiBlockDataSet` into arrays suffixed `_average`, `_minimum`, `_maximum`, `_stddev`. Each component uses only finite values from steps with a matching array and shape. A component with no observations is NaN.
+Aggregates point and cell fields across the upstream sources’ advertised times, preserving spatial blocks. Static inputs contribute one frame. Named blocks can appear in different orders across frames. Connectivity and dimensions must match, and a field may be absent from an individual frame. Each component uses finite observations and yields NaN when all observations are missing. The output uses `_average`, `_minimum`, `_maximum`, and `_stddev` suffixes. Rust callers holding their own frames can use `compute_over_steps`. Direct `Filter::apply` on a multiblock retains the older explicit-frame convention.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |

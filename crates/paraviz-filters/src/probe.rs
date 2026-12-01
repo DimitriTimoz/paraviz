@@ -269,7 +269,7 @@ impl Filter for ProbeOverLineFilter {
         let line: Vec<u32> = (0..=n as u32).collect();
 
         let sampler = SpatialSampler::new(input)?;
-        let weights: Vec<Option<Vec<(usize, f64)>>> = points
+        let weights: Vec<Option<crate::util::SampleWeights>> = points
             .par_iter()
             .map(|&p| sampler.sample_weights(Vec3::from_array(p)))
             .collect();
@@ -317,7 +317,7 @@ pub fn sample_point_component(
     let sampler = SpatialSampler::new(dataset).ok()?;
     let weights = sampler.sample_weights(Vec3::from_array(position))?;
     let mut value = 0.0;
-    for (index, weight) in weights {
+    for &(index, weight) in weights.as_slice() {
         if weight != 0.0 {
             value += array.data.get_f64(index * array.num_components + component) * weight;
         }

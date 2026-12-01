@@ -16,7 +16,7 @@
 | **Legacy VTK** | `.vtk` | Yes | Yes | ASCII & Big-Endian Binary (`POLYDATA`, `STRUCTURED_POINTS`, `RECTILINEAR_GRID`, `STRUCTURED_GRID`, `UNSTRUCTURED_GRID`) via `VtkLegacyFormat` |
 | **VTK XML** | `.vtp`, `.vti`, `.vtu`, `.vtr`, `.vts`, `.vtm` | Yes | Yes | ASCII, Inline Base64 Binary, Appended (`raw` `_` & `base64`), and `vtkZLibDataCompressor` (`VtkXmlFormat`) |
 | **Partitioned VTK XML** | `.pvtp`, `.pvti`, `.pvtu`, `.pvtr`, `.pvts` | Yes | — | Piece-based XML readers assembling sub-pieces safely relative to parent directory |
-| **ParaView Time Series** | `.pvd` | Yes | Yes | `read_pvd_series`, `write_pvd_series`, and lazy on-demand `PvdSeriesSource` |
+| **ParaView Time Series** | `.pvd` | Yes | Yes | `read_pvd_series`, `write_pvd_series`, and lazy on-demand `PvdSeriesSource`. Files at a shared instant form one dataset with named spatial parts |
 | **ParaView File Series** | `.series` | Yes | — | `read_series`, `read_series_at_time`, `inspect_series_time_steps`: JSON time series wrapping `.vtu`/`.vtp`/`.vtk`/etc. |
 | **VTKHDF (HDF5)** | `.vtkhdf` | Yes | — | `read_vtkhdf`, `read_vtkhdf_at_time`, `inspect_vtkhdf_time_steps`: `ImageData`, `PolyData`, `UnstructuredGrid`, `PartitionedDataSet`, `MultiBlockDataSet`, temporal `Steps` |
 | **CGNS (HDF5)** | `.cgns` | Yes | — | `read_cgns`: Multi-base/multi-zone `StructuredGrid`, `UnstructuredGrid`, or `MultiBlockDataSet` with `FlowSolution` arrays |
@@ -39,7 +39,7 @@
 | **ASPRS LAS LiDAR** | `.las` | Yes | — | `read_las`: Uncompressed LAS v1.0–1.4 point clouds with `Intensity`, `Classification`, `Colors` |
 | **Molecular XYZ / PDB** | `.xyz`, `.pdb`, `.ent` | Yes | — | `read_xyz`, `read_pdb` (+ `_at_time` / `inspect_*_time_steps`): Multi-frame trajectories, `CONECT` bonds, `AtomicNumber`, `Radius`, `BFactor` |
 | **Delimited Tables** | `.csv`, `.tsv` | Yes | Yes | Point clouds with numeric columns imported as `point_data` arrays (`PolyData`) |
-| **NIfTI-1** | `.nii`, `.nii.gz` | Yes | Yes | `read_nifti`, `write_nifti`: Automatic `.gz` decompression/compression → `ImageData` |
+| **NIfTI-1** | `.nii`, `.nii.gz` | Yes | Yes | `read_nifti`, `write_nifti`: Scalar single-volume data, native numeric types and voxel-to-world coordinates. Axis-aligned input becomes `ImageData`. Oblique input becomes an affine `StructuredGrid` |
 | **NRRD** | `.nrrd`, `.nhdr` | Yes | — | `read_nrrd`: `raw` and `gzip` encodings (including detached `.nhdr` data files) → `ImageData` |
 | **MetaImage** | `.mhd`, `.mha` | Yes | Yes (`.mha`) | `read_metaimage`, `write_metaimage`: Inline `.mha` and split `.mhd` + `.raw` → `ImageData` |
 | **DICOM** | `.dcm` | Yes | — | `read_dicom`: Uncompressed Explicit/Implicit VR Little-Endian medical slices → `ImageData` |
@@ -49,6 +49,10 @@
 | **Interactive Web Viewer** | `.html`, `.htm` | — | Yes | `write_html_viewer`, `encode_html_viewer`: Zero-CDN standalone WebGL2 3D viewer with orbit/pan/zoom, wireframe, and vertex colors |
 
 ---
+
+For NIfTI, the reader uses `sform` when present, then `qform`. The writer accepts one point-scalar array and an axis-aligned image or affine structured grid. Use `read_nifti_dataset` for either geometry. The image-only `read_nifti` API reports unsupported oblique geometry.
+
+Browser and companion-file support is listed in the [Studio and CLI guide](gui-and-cli.md#browser-file-support). GIF exports from the native session encode one frame at a time and publish only after successful completion.
 
 ## 2. Explicit Reader Selection (`DatasetReader`)
 

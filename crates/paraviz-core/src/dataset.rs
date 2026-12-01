@@ -143,78 +143,34 @@ impl PolyData {
 
     /// Computes smooth vertex normals if `polys` are present and stores them in `point_data`.
     pub fn compute_normals(&mut self) {
-        use rayon::prelude::*;
-        let n_pts = self.points.len();
-        let normals: Vec<Vec3> = if self.polys.len() >= 2048 {
-            let points = &self.points;
-            self.polys
-                .par_chunks(1024)
-                .map(|chunk| {
-                    let mut local = vec![Vec3::ZERO; n_pts];
-                    for poly in chunk {
-                        if poly.len() < 3 {
-                            continue;
-                        }
-                        let (i0, i1, i2) = (poly[0] as usize, poly[1] as usize, poly[2] as usize);
-                        if i0 >= n_pts || i1 >= n_pts || i2 >= n_pts {
-                            continue;
-                        }
-                        let p0 = Vec3::from_array(points[i0]);
-                        let p1 = Vec3::from_array(points[i1]);
-                        let p2 = Vec3::from_array(points[i2]);
-                        let n = (p1 - p0).cross(p2 - p0);
-                        for &idx in poly {
-                            if let Some(acc) = local.get_mut(idx as usize) {
-                                *acc += n;
-                            }
-                        }
-                    }
-                    local
-                })
-                .reduce(
-                    || vec![Vec3::ZERO; n_pts],
-                    |mut a, b| {
-                        for (va, vb) in a.iter_mut().zip(b.iter()) {
-                            *va += *vb;
-                        }
-                        a
-                    },
-                )
-        } else {
-            let mut acc = vec![Vec3::ZERO; n_pts];
-            for poly in &self.polys {
-                if poly.len() < 3 {
-                    continue;
-                }
-                let (i0, i1, i2) = (poly[0] as usize, poly[1] as usize, poly[2] as usize);
-                if i0 >= n_pts || i1 >= n_pts || i2 >= n_pts {
-                    continue;
-                }
-                let p0 = Vec3::from_array(self.points[i0]);
-                let p1 = Vec3::from_array(self.points[i1]);
-                let p2 = Vec3::from_array(self.points[i2]);
-                let n = (p1 - p0).cross(p2 - p0);
-                for &idx in poly {
-                    if let Some(v) = acc.get_mut(idx as usize) {
-                        *v += n;
-                    }
-                }
+        let mut normals = vec![Vec3::ZERO; self.points.len()];
+        for poly in &self.polys {
+            if poly.len() < 3 || poly.iter().any(|&id| id as usize >= self.points.len()) {
+                continue;
             }
-            acc
-        };
-        let flat: Vec<[f32; 3]> = normals
-            .into_par_iter()
-            .map(|n| {
-                let len = n.length();
-                if len > 1e-12 {
-                    (n / len).to_array()
+            let p0 = Vec3::from_array(self.points[poly[0] as usize]);
+            let normal = poly[1..].windows(2).fold(Vec3::ZERO, |normal, pair| {
+                let a = Vec3::from_array(self.points[pair[0] as usize]) - p0;
+                let b = Vec3::from_array(self.points[pair[1] as usize]) - p0;
+                normal + a.cross(b)
+            });
+            for &id in poly {
+                normals[id as usize] += normal;
+            }
+        }
+        let flat = normals
+            .into_iter()
+            .flat_map(|normal| {
+                let len = normal.length();
+                if len > 1e-12 && len.is_finite() {
+                    (normal / len).to_array()
                 } else {
                     [0.0, 0.0, 1.0]
                 }
             })
             .collect();
         self.point_data
-            .set_normals(DataArray::vectors_f32("Normals", flat));
+            .set_normals(DataArray::new("Normals", 3, crate::ArrayData::F32(flat)));
     }
 
     /// Triangulates polygons (using ear-clipping for n-gons >= 4 so concave polygons are handled
@@ -223,14 +179,7 @@ impl PolyData {
         let n_pts = self.points.len();
         let mut tris = Vec::with_capacity(self.polys.len() * 2);
         for poly in &self.polys {
-            if poly.len() < 3 || poly.iter().any(|&v| (v as usize) >= n_pts) {
-                continue;
-            }
-            if poly.len() == 3 {
-                tris.push([poly[0], poly[1], poly[2]]);
-            } else {
-                ear_clip_polygon(&self.points, poly, &mut tris);
-            }
+            triangulate_polygon(&self.points, poly, &mut tris);
         }
         for strip in &self.strips {
             if strip.len() < 3 || strip.iter().any(|&v| (v as usize) >= n_pts) {
@@ -246,6 +195,14 @@ impl PolyData {
         }
         tris
     }
+}
+
+/// Appends triangles for one polygon, retaining the original point indices.
+pub fn triangulate_polygon(points: &[[f32; 3]], polygon: &[u32], output: &mut Vec<[u32; 3]>) {
+    if polygon.len() < 3 || polygon.iter().any(|&id| id as usize >= points.len()) {
+        return;
+    }
+    ear_clip_polygon(points, polygon, output);
 }
 
 /// Ear-clipping triangulation of a 3D polygon projected onto its Newell normal plane.

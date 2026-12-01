@@ -24,6 +24,7 @@ pub use surface::{
     extract_indexed_surface_scalars, prepare_surface, prepare_surface_indexed,
     prepare_surface_indexed_with_style, prepare_surface_with_style,
 };
+pub(crate) use wireframe_points::prepare_volume_with_limits;
 pub use wireframe_points::{
     build_axes_gizmo_mesh, prepare_points, prepare_points_with_style, prepare_volume,
     prepare_volume_with_style, prepare_widgets, prepare_wireframe, prepare_wireframe_with_style,

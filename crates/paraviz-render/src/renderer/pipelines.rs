@@ -20,28 +20,37 @@ pub(super) fn build_cached_geometry(
     queue: &wgpu::Queue,
     dataset: &DataSet,
     style: &ActorStyle,
-) -> CachedGeometry {
-    match style.representation {
+) -> Result<CachedGeometry, RenderError> {
+    Ok(match style.representation {
         Representation::Surface => {
             let prep = mesh_prep::prepare_surface_indexed_with_style(dataset, style);
             if prep.indices.is_empty() || prep.geom_vertices.is_empty() {
-                return CachedGeometry::Empty;
+                return Ok(CachedGeometry::Empty);
             }
-            let geom_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("paraviz-surface-geom-vb"),
-                contents: bytemuck::cast_slice(&prep.geom_vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            let scalar_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("paraviz-surface-scalar-vb"),
-                contents: bytemuck::cast_slice(&prep.scalars),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            });
-            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("paraviz-surface-ib"),
-                contents: bytemuck::cast_slice(&prep.indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
+            let geom_buffer = checked_geometry_buffer(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("paraviz-surface-geom-vb"),
+                    contents: bytemuck::cast_slice(&prep.geom_vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                },
+            )?;
+            let scalar_buffer = checked_geometry_buffer(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("paraviz-surface-scalar-vb"),
+                    contents: bytemuck::cast_slice(&prep.scalars),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                },
+            )?;
+            let index_buffer = checked_geometry_buffer(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("paraviz-surface-ib"),
+                    contents: bytemuck::cast_slice(&prep.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            )?;
             CachedGeometry::SurfaceIndexed {
                 geom_buffer,
                 scalar_buffer,
@@ -55,13 +64,16 @@ pub(super) fn build_cached_geometry(
         Representation::SurfaceWithEdges => {
             let prep = mesh_prep::prepare_surface_with_style(dataset, style);
             if prep.vertices.is_empty() {
-                return CachedGeometry::Empty;
+                return Ok(CachedGeometry::Empty);
             }
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("paraviz-surface-edges-vb"),
-                contents: bytemuck::cast_slice(&prep.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+            let buffer = checked_geometry_buffer(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("paraviz-surface-edges-vb"),
+                    contents: bytemuck::cast_slice(&prep.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                },
+            )?;
             CachedGeometry::SurfaceEdges {
                 buffer,
                 vertex_count: prep.vertices.len() as u32,
@@ -71,13 +83,16 @@ pub(super) fn build_cached_geometry(
         Representation::Wireframe => {
             let prep = mesh_prep::prepare_wireframe_with_style(dataset, style);
             if prep.vertices.is_empty() {
-                return CachedGeometry::Empty;
+                return Ok(CachedGeometry::Empty);
             }
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("paraviz-wireframe-vb"),
-                contents: bytemuck::cast_slice(&prep.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+            let buffer = checked_geometry_buffer(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("paraviz-wireframe-vb"),
+                    contents: bytemuck::cast_slice(&prep.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                },
+            )?;
             CachedGeometry::Lines {
                 buffer,
                 vertex_count: prep.vertices.len() as u32,
@@ -87,13 +102,16 @@ pub(super) fn build_cached_geometry(
         Representation::Outline => {
             let verts = mesh_prep::prepare_outline(&style.dataset_bounds(dataset));
             if verts.is_empty() {
-                return CachedGeometry::Empty;
+                return Ok(CachedGeometry::Empty);
             }
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("paraviz-outline-vb"),
-                contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+            let buffer = checked_geometry_buffer(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("paraviz-outline-vb"),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                },
+            )?;
             CachedGeometry::Lines {
                 buffer,
                 vertex_count: verts.len() as u32,
@@ -103,13 +121,16 @@ pub(super) fn build_cached_geometry(
         Representation::Points | Representation::PointGaussian => {
             let prep = mesh_prep::prepare_points_with_style(dataset, style);
             if prep.instances.is_empty() {
-                return CachedGeometry::Empty;
+                return Ok(CachedGeometry::Empty);
             }
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("paraviz-points-ib"),
-                contents: bytemuck::cast_slice(&prep.instances),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+            let buffer = checked_geometry_buffer(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("paraviz-points-ib"),
+                    contents: bytemuck::cast_slice(&prep.instances),
+                    usage: wgpu::BufferUsages::VERTEX,
+                },
+            )?;
             CachedGeometry::Points {
                 buffer,
                 instance_count: prep.instances.len() as u32,
@@ -117,8 +138,14 @@ pub(super) fn build_cached_geometry(
             }
         }
         Representation::Volume => {
-            let Some(vol) = mesh_prep::prepare_volume_with_style(dataset, style) else {
-                return CachedGeometry::Empty;
+            let Some(vol) = mesh_prep::prepare_volume_with_limits(
+                dataset,
+                style,
+                device.limits().max_texture_dimension_3d as usize,
+                device.limits().max_buffer_size.min(512 * 1024 * 1024) as usize,
+            )?
+            else {
+                return Ok(CachedGeometry::Empty);
             };
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("paraviz-volume-3d"),
@@ -163,9 +190,22 @@ pub(super) fn build_cached_geometry(
                 auto_range: vol.scalar_range,
             }
         }
-    }
+    })
 }
 
+fn checked_geometry_buffer(
+    device: &wgpu::Device,
+    descriptor: &wgpu::util::BufferInitDescriptor<'_>,
+) -> Result<wgpu::Buffer, RenderError> {
+    let bytes = (descriptor.contents.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+    if bytes > device.limits().max_buffer_size {
+        return Err(RenderError::ResourceLimit(format!(
+            "{} requires {bytes} bytes",
+            descriptor.label.unwrap_or("GPU mesh buffer")
+        )));
+    }
+    Ok(device.create_buffer_init(descriptor))
+}
 
 pub(super) fn create_lut_texture(
     device: &wgpu::Device,
