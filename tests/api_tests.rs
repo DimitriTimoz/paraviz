@@ -373,3 +373,133 @@ fn string_arguments_accept_str_string_and_ref() {
     let _ = fs::remove_file(&out);
     assert!(html.contains("Iso"));
 }
+
+#[test]
+fn temporal_statistics_follow_pvd_frames_without_collapsing_spatial_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut xml = String::from(r#"<VTKFile type="Collection"><Collection>"#);
+    for (time, values) in [(0, [2.0, 10.0]), (1, [6.0, 14.0])] {
+        for (part, value) in values.into_iter().enumerate().rev() {
+            let name = format!("t{time}-{part}.vti");
+            let mut image = ImageData::new([2; 3], [0.0; 3], [1.0; 3]);
+            image
+                .point_data
+                .set_scalars(DataArray::scalars_f32("p", vec![value; 8]));
+            image
+                .cell_data
+                .set_scalars(DataArray::scalars_f32("c", vec![2.0 * value]));
+            write_dataset(dir.path().join(&name), &DataSet::ImageData(image)).unwrap();
+            xml.push_str(&format!(
+                r#"<DataSet timestep="{time}" group="mesh" part="{part}" file="{name}"/>"#
+            ));
+        }
+    }
+    xml.push_str("</Collection></VTKFile>");
+    let pvd = dir.path().join("series.pvd");
+    fs::write(&pvd, xml).unwrap();
+
+    let mut session = ParaViz::new();
+    let source = session.open(&pvd).unwrap();
+    assert_eq!(session.all_time_steps(), [0.0, 1.0]);
+    let stats = session
+        .add_filter_cfg(
+            "Statistics",
+            source,
+            FilterConfig::TemporalStatistics(TemporalStatisticsFilter::default()),
+        )
+        .unwrap();
+    for time in [0.0, 1.0] {
+        session.set_time(time);
+        let result = session.evaluate(stats).unwrap();
+        let DataSet::MultiBlock(result) = result.as_ref() else {
+            panic!("expected both spatial blocks")
+        };
+        assert_eq!(result.blocks.len(), 2);
+        for (part, (name, data)) in result.blocks.iter().enumerate() {
+            assert_eq!(name, &format!("mesh/part_{part}"));
+            let expected = [4.0, 12.0][part];
+            assert_eq!(
+                data.point_data()
+                    .unwrap()
+                    .get("p_average")
+                    .unwrap()
+                    .get_scalar(0),
+                expected
+            );
+            assert_eq!(
+                data.cell_data()
+                    .unwrap()
+                    .get("c_average")
+                    .unwrap()
+                    .get_scalar(0),
+                expected * 2.0
+            );
+        }
+    }
+    let frames = paraviz::io::read_pvd_series(&pvd).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].1.num_points(), 16);
+    assert_eq!(read_dataset(&pvd).unwrap().num_points(), 32);
+}
+
+#[test]
+fn integrates_flat_images_and_weights_polyline_segments() {
+    let mut image = ImageData::new([2, 2, 1], [0.0; 3], [1.0; 3]);
+    image
+        .point_data
+        .set_scalars(DataArray::scalars_f32("one", vec![1.0; 4]));
+    let filter = IntegrateVariablesFilter::default();
+    let area = filter.apply(&DataSet::ImageData(image)).unwrap();
+    assert_eq!(
+        area.cell_data().unwrap().get("Area").unwrap().get_scalar(0),
+        1.0
+    );
+    assert_eq!(
+        area.point_data().unwrap().get("one").unwrap().get_scalar(0),
+        1.0
+    );
+
+    let mut line = PolyData {
+        points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+        lines: vec![vec![0, 1, 2]],
+        ..Default::default()
+    };
+    line.point_data
+        .set_scalars(DataArray::scalars_f32("x", vec![0.0, 1.0, 3.0]));
+    let integral = filter.apply(&DataSet::PolyData(line)).unwrap();
+    assert_eq!(
+        integral
+            .point_data()
+            .unwrap()
+            .get("x")
+            .unwrap()
+            .get_scalar(0),
+        4.5
+    );
+}
+
+#[test]
+fn gif_failure_restores_time_and_keeps_existing_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let dataset = WaveletSource::with_extent(2).execute(0.0).unwrap();
+    write_dataset(dir.path().join("available.vti"), &dataset).unwrap();
+    let pvd = dir.path().join("sequence.pvd");
+    fs::write(
+        &pvd,
+        r#"<VTKFile type="Collection"><Collection>
+        <DataSet timestep="0" file="available.vti"/>
+        <DataSet timestep="1" file="missing.vti"/>
+        </Collection></VTKFile>"#,
+    )
+    .unwrap();
+
+    let mut session = ParaViz::new();
+    let source = session.open(pvd).unwrap();
+    session.show(source);
+    session.set_time(0.125);
+    let gif = dir.path().join("animation.gif");
+    fs::write(&gif, b"existing").unwrap();
+    assert!(session.render_timeseries_gif(&gif, 32, 32, 25).is_err());
+    assert_eq!(session.time, 0.125);
+    assert_eq!(fs::read(gif).unwrap(), b"existing");
+}

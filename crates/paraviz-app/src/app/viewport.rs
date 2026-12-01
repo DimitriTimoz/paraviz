@@ -4,6 +4,23 @@ impl ParaVizApp {
     pub(super) fn draw_viewport(&mut self, ui: &mut egui::Ui) {
         let full_rect = ui.available_rect_before_wrap();
         let pane_rects = split_viewport_rects(full_rect, self.viewport_layout);
+        let ids: std::collections::HashSet<_> = self
+            .session
+            .nodes()
+            .iter()
+            .filter(|node| {
+                node.style.visible
+                    || self.panes[..pane_rects.len()].iter().any(|pane| {
+                        pane.kind == PaneKind::View3D
+                            && pane
+                                .visible_nodes_override
+                                .as_ref()
+                                .is_some_and(|ids| ids.contains(&node.id))
+                    })
+            })
+            .map(|node| node.id.0)
+            .collect();
+        self.renderer.retain_actor_cache(|id| ids.contains(&id));
 
         for (idx, rect) in pane_rects.into_iter().enumerate() {
             if idx >= self.panes.len() {
@@ -246,6 +263,63 @@ impl ParaVizApp {
         }
     }
 
+    fn render_pane_into_target(
+        &mut self,
+        pane_idx: usize,
+        scene: &RenderScene,
+        width: u32,
+        height: u32,
+    ) -> Result<(), paraviz::render::RenderError> {
+        if !self.renderer.valid_target_dimensions(width, height) {
+            return Err(paraviz::render::RenderError::InvalidDimensions { width, height });
+        }
+        let pane = &mut self.panes[pane_idx];
+        let replace = pane.tex_size != (width, height) || pane.target_view.is_none();
+        let new_view = replace.then(|| {
+            self.device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("ParaViz pane color"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
+        let view = new_view.as_ref().or(pane.target_view.as_ref()).unwrap();
+        self.renderer
+            .render_to_view_shared(scene, view, width, height)?;
+
+        if let Some(view) = new_view {
+            let mut egui_renderer = self.egui_renderer.write();
+            if let Some(id) = pane.tex_id {
+                egui_renderer.update_egui_texture_from_wgpu_texture(
+                    &self.device,
+                    &view,
+                    wgpu::FilterMode::Linear,
+                    id,
+                );
+            } else {
+                pane.tex_id = Some(egui_renderer.register_native_texture(
+                    &self.device,
+                    &view,
+                    wgpu::FilterMode::Linear,
+                ));
+            }
+            pane.tex_size = (width, height);
+            pane.target_view = Some(view);
+        }
+        Ok(())
+    }
+
     fn draw_3d_pane(&mut self, ui: &mut egui::Ui, pane_idx: usize, rect: egui::Rect) {
         let pal = palette(self.theme);
         let avail = rect.size();
@@ -278,30 +352,9 @@ impl ParaVizApp {
                     total_points += a.dataset.num_points();
                     total_cells += a.dataset.num_cells();
                 }
-                match self.renderer.render_to_texture(&scene, w, h) {
-                    Ok(view) => {
-                        let mut egui_r = self.egui_renderer.write();
-                        match self.panes[pane_idx].tex_id {
-                            None => {
-                                let id = egui_r.register_native_texture(
-                                    &self.device,
-                                    view,
-                                    wgpu::FilterMode::Linear,
-                                );
-                                self.panes[pane_idx].tex_id = Some(id);
-                                self.panes[pane_idx].tex_size = (w, h);
-                            }
-                            Some(id) if self.panes[pane_idx].tex_size != (w, h) => {
-                                egui_r.update_egui_texture_from_wgpu_texture(
-                                    &self.device,
-                                    view,
-                                    wgpu::FilterMode::Linear,
-                                    id,
-                                );
-                                self.panes[pane_idx].tex_size = (w, h);
-                            }
-                            Some(_) => {}
-                        }
+                let result = self.render_pane_into_target(pane_idx, &scene, w, h);
+                match result {
+                    Ok(()) => {
                         self.panes[pane_idx].cached_scene = Some(scene);
                         self.panes[pane_idx].cached_total_points = total_points;
                         self.panes[pane_idx].cached_total_cells = total_cells;
@@ -1432,6 +1485,34 @@ fn paint_scalar_bar_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_pane_keeps_its_gpu_texture_when_other_panes_render_or_resize() {
+        let gpu = WebGpuRenderer::new_headless().expect("headless GPU");
+        let device = gpu.device().clone();
+        let egui_renderer =
+            egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
+        let mut app = ParaVizApp::new_headless(
+            device,
+            gpu.queue().clone(),
+            Arc::new(egui::epaint::mutex::RwLock::new(egui_renderer)),
+            &egui::Context::default(),
+        );
+        let first = RenderScene::new();
+        let mut second = RenderScene::new();
+        second.camera.orbit(0.9, 0.3);
+        app.render_pane_into_target(0, &first, 64, 64).unwrap();
+        app.render_pane_into_target(1, &second, 64, 64).unwrap();
+        let first_view = app.panes[0].target_view.clone().unwrap();
+        let second_view = app.panes[1].target_view.clone().unwrap();
+        assert_ne!(first_view, second_view);
+        let id = app.panes[1].tex_id;
+        app.render_pane_into_target(1, &second, 72, 64).unwrap();
+        app.render_pane_into_target(0, &first, 64, 64).unwrap();
+        assert_eq!(app.panes[0].target_view.as_ref(), Some(&first_view));
+        assert_ne!(app.panes[1].target_view.as_ref(), Some(&second_view));
+        assert_eq!(app.panes[1].tex_id, id);
+    }
 
     #[test]
     fn scalar_bar_rect_drag_and_resize_clamped() {

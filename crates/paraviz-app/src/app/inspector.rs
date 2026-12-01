@@ -52,6 +52,8 @@ impl ParaVizApp {
             });
             if changed {
                 if self.auto_apply {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.cancel_active_job(false);
                     if let Err(e) = self.session.update_source_cfg(sel_id, working) {
                         self.error_message = Some(format!("Update source error: {e}"));
                     } else {
@@ -67,6 +69,8 @@ impl ParaVizApp {
                 && let Some((id, pending)) = self.pending_source.take()
                 && id == sel_id
             {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.cancel_active_job(false);
                 if let Err(e) = self.session.update_source_cfg(sel_id, pending) {
                     self.error_message = Some(format!("Update source error: {e}"));
                 } else {

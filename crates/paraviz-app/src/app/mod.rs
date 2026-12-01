@@ -1,5 +1,4 @@
 pub(crate) use crate::charts::{draw_chart_tab, draw_opacity_tf_editor, ChartMode, ChartState};
-pub(crate) use crate::cli::format_memory_bytes;
 pub(crate) use crate::modals::{
     draw_modal, is_raw_volume_ext, native_save_file, AppModal, ExportAbModalState, GifModalState,
     GpuContourModalState, ModalAction, RawVolumeModalState, ScreenshotModalState,
@@ -18,6 +17,7 @@ use crate::updater::{
     UpdateEvent, UpdateStatus, RELEASES_PAGE_URL,
 };
 use paraviz::PipelineState;
+type HistoryState = PipelineState<Arc<DataSet>>;
 use paraviz::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -36,8 +36,22 @@ mod menu_pipeline;
 mod showcase_video;
 mod viewport;
 mod temporal_probe;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker_queue;
 
 use drawer::{dataset_cell_center, dataset_element_scalar, dataset_point_at, export_spreadsheet_csv};
+
+pub(crate) fn format_memory_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.2} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
@@ -235,6 +249,7 @@ pub(crate) struct ViewportPane {
     pub(crate) camera: Camera,
     pub(crate) tex_id: Option<egui::TextureId>,
     pub(crate) tex_size: (u32, u32),
+    pub(crate) target_view: Option<wgpu::TextureView>,
     pub(crate) cache_key: Option<ViewportCacheKey>,
     pub(crate) cached_scene: Option<RenderScene>,
     pub(crate) cached_total_points: usize,
@@ -280,6 +295,7 @@ pub(crate) struct ActiveWorkerJob {
     pub(crate) cancel_flag: Arc<AtomicBool>,
     pub(crate) cancel_node_to_remove: Option<NodeId>,
     pub(crate) restore_visibility: Vec<(NodeId, bool)>,
+    pub(crate) config_on_success: Option<FilterConfig>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -288,7 +304,7 @@ pub(crate) enum WorkerPayload {
         path: PathBuf,
         reader: paraviz::io::DatasetReader,
         used_reader: Option<paraviz::io::DatasetReader>,
-        result: Result<(DataSet, Vec<f64>), String>,
+        result: Result<LoadedFile, String>,
     },
     RawVolume {
         path: PathBuf,
@@ -304,6 +320,13 @@ pub(crate) enum WorkerPayload {
         open_probe_chart: bool,
         result: Result<DataSet, String>,
     },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct LoadedFile {
+    dataset: DataSet,
+    steps: Vec<f64>,
+    evaluated_at: Option<f64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -346,8 +369,8 @@ pub struct ParaVizApp {
     renaming_node: Option<(NodeId, String)>,
     copied_filter: Option<(String, FilterConfig)>,
     copied_filter_chain: Vec<(String, FilterConfig)>,
-    undo_stack: Vec<PipelineState>,
-    redo_stack: Vec<PipelineState>,
+    undo_stack: Vec<HistoryState>,
+    redo_stack: Vec<HistoryState>,
     last_undo_snapshot_at: Option<Instant>,
     workspace_profile: WorkspaceProfile,
     command_palette_open: bool,
@@ -413,6 +436,8 @@ pub struct ParaVizApp {
     active_job: Option<ActiveWorkerJob>,
     #[cfg(not(target_arch = "wasm32"))]
     worker_tx: mpsc::Sender<WorkerCompletion>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker_queue: worker_queue::WorkerQueue,
     #[cfg(not(target_arch = "wasm32"))]
     worker_rx: mpsc::Receiver<WorkerCompletion>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -569,6 +594,8 @@ impl ParaVizApp {
             active_job: None,
             #[cfg(not(target_arch = "wasm32"))]
             worker_tx,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker_queue: worker_queue::WorkerQueue::new(),
             #[cfg(not(target_arch = "wasm32"))]
             worker_rx,
             #[cfg(not(target_arch = "wasm32"))]
@@ -926,9 +953,23 @@ impl ParaVizApp {
                 }
             }
         } else {
-            self.error_message = Some(format!(
-                "Browser build currently loads .json state files and built-in Demos/Sources; use the native desktop app for '{name}'."
-            ));
+            match paraviz::io::read_dataset_bytes(name, bytes) {
+                Ok(data) => {
+                    self.push_undo_snapshot();
+                    let first = self.session.nodes().is_empty();
+                    let id = self.session.add_dataset(name, data);
+                    self.session.show(id);
+                    if first {
+                        let _ = self.session.camera_preset(CameraPreset::Isometric);
+                    }
+                    self.sync_all_panes_to_session_camera();
+                    self.select_node(id);
+                    self.invalidate_viewport();
+                    self.error_message = None;
+                    self.status_message = format!("Opened {name}");
+                }
+                Err(error) => self.error_message = Some(format!("Failed to open {name}: {error}")),
+            }
         }
     }
 
@@ -1259,16 +1300,10 @@ impl ParaVizApp {
         };
         let is_probe = matches!(cfg, FilterConfig::ProbeOverLine(_));
         let label = self.unique_label(cfg.default_label());
-        #[cfg(not(target_arch = "wasm32"))]
-        let parent_ds = self
-            .session
-            .node(parent_id)
-            .ok()
-            .and_then(|n| n.dataset().cloned());
         match self.session.add_filter_cfg(label.clone(), parent_id, cfg.clone()) {
             Ok(id) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(input_ds) = parent_ds {
+                {
                     if let Some(repr) = repr_override
                         && let Ok(n) = self.session.node_mut(id)
                     {
@@ -1280,16 +1315,15 @@ impl ParaVizApp {
                         id,
                         label,
                         cfg,
-                        input_ds,
                         true,
                         repr_override,
                         is_probe,
                         Some(id),
-                        Vec::new(),
                     );
-                    return;
                 }
 
+                #[cfg(target_arch = "wasm32")]
+                {
                 let eval_res = self.session.evaluate(id);
                 let handle = self.session.show(id);
                 if let Some(repr) = repr_override {
@@ -1308,6 +1342,7 @@ impl ParaVizApp {
                     self.drawer_tab = DrawerTab::Chart;
                     self.show_drawer = true;
                 }
+                }
             }
             Err(e) => {
                 self.error_message = Some(format!("Failed to add filter: {e}"));
@@ -1316,67 +1351,42 @@ impl ParaVizApp {
     }
 
     pub(super) fn apply_filter_update(&mut self, id: NodeId, cfg: FilterConfig) {
-        self.push_undo_snapshot_throttled();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.cancel_active_job(false);
-            let parent_ds = self
-                .session
-                .node(id)
-                .ok()
-                .and_then(|n| n.parent)
-                .and_then(|pid| self.session.node(pid).ok())
-                .and_then(|pn| pn.dataset().cloned());
-            if let Some(input_ds) = parent_ds {
-                let mut restore_visibility = Vec::new();
-                let mut stack = vec![id];
-                while let Some(cur) = stack.pop() {
-                    if let Ok(n) = self.session.node(cur) {
-                        restore_visibility.push((cur, n.style.visible));
-                    }
-                    for child in self.session.nodes() {
-                        if child.parent == Some(cur) {
-                            stack.push(child.id);
-                        }
-                    }
-                }
-                let label = self
-                    .session
-                    .node(id)
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|_| cfg.default_label().to_string());
-                if let Err(e) = self.session.update_filter_cfg(id, cfg.clone()) {
-                    self.error_message = Some(format!("Update filter error: {e}"));
+            let label = match self.session.node(id) {
+                Ok(node) => node.name.clone(),
+                Err(error) => {
+                    self.error_message = Some(error.to_string());
                     return;
                 }
-                for &(nid, _) in &restore_visibility {
-                    self.session.hide(nid);
-                }
-                self.pending_filter = None;
-                self.error_message = None;
-                self.clear_stats_caches_for_node(id);
-                self.spawn_filter_eval_job(
-                    id,
-                    label,
-                    cfg,
-                    input_ds,
-                    false,
-                    None,
-                    false,
-                    None,
-                    restore_visibility,
-                );
-                return;
-            }
+            };
+            self.spawn_filter_eval_job(id, label, cfg, false, None, false, None);
         }
-
-        if let Err(e) = self.session.update_filter_cfg(id, cfg) {
-            self.error_message = Some(format!("Update filter error: {e}"));
-        } else {
-            self.pending_filter = None;
-            self.error_message = None;
-            self.clear_stats_caches_for_node(id);
-            self.invalidate_viewport();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let result = self
+                .session
+                .prepare_filter_evaluation(id, &cfg)
+                .and_then(|mut graph| Ok(graph.update(id, self.session.time)?));
+            match result {
+                Ok(data) => {
+                    self.push_undo_snapshot_throttled();
+                    let time = self.session.time;
+                    if let Err(error) = self
+                        .session
+                        .update_filter_cfg(id, cfg)
+                        .and_then(|()| self.session.seed_evaluated(id, data, time))
+                    {
+                        self.error_message = Some(error.to_string());
+                        return;
+                    }
+                    self.pending_filter = None;
+                    self.error_message = None;
+                    self.clear_stats_caches_for_node(id);
+                    self.invalidate_viewport();
+                }
+                Err(error) => self.error_message = Some(format!("Filter update failed: {error}")),
+            }
         }
     }
 
@@ -1390,6 +1400,10 @@ impl ParaVizApp {
     pub(super) fn cancel_active_job(&mut self, update_status: bool) {
         if let Some(job) = self.active_job.take() {
             job.cancel_flag.store(true, Ordering::Relaxed);
+            self.worker_queue.clear_pending();
+            if job.config_on_success.is_some() {
+                self.pending_filter = None;
+            }
             for (nid, vis) in job.restore_visibility {
                 if vis {
                     if self.session.node(nid).is_ok() {
@@ -1432,12 +1446,14 @@ impl ParaVizApp {
             cancel_flag: cancel_flag.clone(),
             cancel_node_to_remove: None,
             restore_visibility: Vec::new(),
+            config_on_success: None,
         });
         self.status_message = label;
         self.error_message = None;
 
+        let requested_time = (!self.session.nodes().is_empty()).then_some(self.session.time);
         let tx = self.worker_tx.clone();
-        std::thread::spawn(move || {
+        self.worker_queue.submit(move || {
             if cancel_flag.load(Ordering::Relaxed) {
                 return;
             }
@@ -1446,23 +1462,41 @@ impl ParaVizApp {
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            let result = if ext == "pvd" && reader == paraviz::io::DatasetReader::Auto {
+            let load_temporal = |source: &dyn Source| {
+                let steps = source.request_information().time_steps;
+                let evaluated_at = requested_time
+                    .or_else(|| steps.first().copied())
+                    .unwrap_or(0.0);
+                source
+                    .execute(evaluated_at)
+                    .map_err(|error| error.to_string())
+                    .map(|dataset| LoadedFile {
+                        dataset,
+                        steps,
+                        evaluated_at: Some(evaluated_at),
+                    })
+            };
+            let result = if ext == "pvd"
+                && matches!(
+                    reader,
+                    paraviz::io::DatasetReader::Auto | paraviz::io::DatasetReader::VtkXml
+                ) {
                 paraviz::io::PvdSeriesSource::new(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|pvd| {
-                        let ts = pvd.time_steps();
-                        let first_t = ts.first().copied().unwrap_or(0.0);
-                        pvd.execute(first_t)
-                            .map(|ds| (ds, ts))
-                            .map_err(|e| e.to_string())
-                    })
+                    .map_err(|error| error.to_string())
+                    .and_then(|source| load_temporal(&source))
             } else {
-                paraviz::io::read_dataset_with_reader(&path, reader)
-                    .map(|(ds, resolved)| {
-                        let ts = inspect_file_time_steps(&path, resolved);
-                        (ds, ts)
-                    })
-                    .map_err(|e| e.to_string())
+                let source = paraviz::io::VtkFileSource::with_reader(&path, reader);
+                if source.request_information().time_steps.is_empty() {
+                    paraviz::io::read_dataset_with_reader(&path, reader)
+                        .map(|(dataset, _)| LoadedFile {
+                            dataset,
+                            steps: Vec::new(),
+                            evaluated_at: None,
+                        })
+                        .map_err(|error| error.to_string())
+                } else {
+                    load_temporal(&source)
+                }
             };
             if cancel_flag.load(Ordering::Relaxed) {
                 return;
@@ -1503,12 +1537,13 @@ impl ParaVizApp {
             cancel_flag: cancel_flag.clone(),
             cancel_node_to_remove: None,
             restore_visibility: Vec::new(),
+            config_on_success: None,
         });
         self.status_message = label;
         self.error_message = None;
 
         let tx = self.worker_tx.clone();
-        std::thread::spawn(move || {
+        self.worker_queue.submit(move || {
             if cancel_flag.load(Ordering::Relaxed) {
                 return;
             }
@@ -1536,14 +1571,22 @@ impl ParaVizApp {
         node_id: NodeId,
         label: String,
         cfg: FilterConfig,
-        input_ds: Arc<DataSet>,
         show_on_finish: bool,
         repr_override: Option<Representation>,
         open_probe_chart: bool,
         cancel_node_to_remove: Option<NodeId>,
-        restore_visibility: Vec<(NodeId, bool)>,
     ) {
         self.cancel_active_job(false);
+        let mut graph = match self.session.prepare_filter_evaluation(node_id, &cfg) {
+            Ok(graph) => graph,
+            Err(error) => {
+                if cancel_node_to_remove == Some(node_id) {
+                    self.remove_node_and_cleanup(node_id);
+                }
+                self.error_message = Some(format!("Filter '{label}' failed: {error}"));
+                return;
+            }
+        };
         let (job_id, cancel_flag) = self.next_worker_job_id();
         let time = self.session.time;
         let job_label = format!("Evaluating {label}...");
@@ -1553,17 +1596,26 @@ impl ParaVizApp {
             started_at: Instant::now(),
             cancel_flag: cancel_flag.clone(),
             cancel_node_to_remove,
-            restore_visibility,
+            restore_visibility: Vec::new(),
+            config_on_success: cancel_node_to_remove.is_none().then(|| cfg.clone()),
         });
+        if cancel_node_to_remove.is_none() {
+            self.pending_filter = Some((node_id, cfg));
+        }
         self.status_message = job_label;
 
         let tx = self.worker_tx.clone();
-        std::thread::spawn(move || {
+        self.worker_queue.submit(move || {
             if cancel_flag.load(Ordering::Relaxed) {
                 return;
             }
-            let filter = cfg.build_filter();
-            let result = filter.apply(&input_ds).map_err(|e| e.to_string());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                graph.update_cancellable(node_id, time, &cancel_flag)
+            }))
+            .map_err(|_| "Filter worker terminated unexpectedly".to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+            drop(graph);
+            let result = result.map(Arc::unwrap_or_clone);
             if cancel_flag.load(Ordering::Relaxed) {
                 return;
             }
@@ -1604,12 +1656,19 @@ impl ParaVizApp {
                     used_reader,
                     result,
                 } => match result {
-                    Ok((dataset, time_steps)) => {
+                    Ok(LoadedFile {
+                        dataset,
+                        steps: time_steps,
+                        evaluated_at,
+                    }) => {
                         let is_first = self.session.nodes().is_empty();
-                        if is_first
-                            && let Some(first_t) = time_steps.first().copied()
-                        {
-                            self.session.time = first_t;
+                        if let Some(at) = evaluated_at {
+                            if is_first {
+                                self.session.time = at;
+                            } else if at != self.session.time {
+                                self.spawn_open_file_job(path, reader);
+                                continue;
+                            }
                         }
                         match self
                             .session
@@ -1699,8 +1758,16 @@ impl ParaVizApp {
                     }
                     match result {
                         Ok(ds) => {
-                            if let Err(e) = self.session.seed_evaluated(node_id, Arc::new(ds), time)
-                            {
+                            let commit = if let Some(config) = finished_job.config_on_success {
+                                self.push_undo_snapshot_throttled();
+                                self.pending_filter = None;
+                                self.session.update_filter_cfg(node_id, config)
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(e) = commit.and_then(|()| {
+                                self.session.seed_evaluated(node_id, Arc::new(ds), time)
+                            }) {
                                 self.error_message = Some(format!("Filter '{label}' failed: {e}"));
                             } else {
                                 if show_on_finish && self.session.node(node_id).is_ok() {
@@ -1866,7 +1933,7 @@ impl ParaVizApp {
         } else if let (Some(parent), Some(flt)) = (node.parent, node.filter_config) {
             self.session.add_filter_cfg(label.clone(), parent, flt)
         } else if let Some(ds) = node.cached_dataset {
-            Ok(self.session.add_dataset(label.clone(), (*ds).clone()))
+            Ok(self.session.add_shared_dataset(label.clone(), ds))
         } else {
             return;
         };
@@ -2158,7 +2225,19 @@ impl ParaVizApp {
             .unwrap_or(0);
         let next_idx =
             (cur_idx as isize + delta_steps).rem_euclid(steps.len() as isize) as usize;
-        self.session.set_time(steps[next_idx]);
+        self.set_active_time(steps[next_idx]);
+    }
+
+    pub(super) fn set_active_time(&mut self, time: f64) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.session.time != time
+            && self.active_job.as_ref().is_some_and(|job| {
+                job.config_on_success.is_some() || job.cancel_node_to_remove.is_some()
+            })
+        {
+            self.cancel_active_job(false);
+        }
+        self.session.set_time(time);
         self.clear_stats_caches();
         self.invalidate_viewport();
     }
@@ -2285,7 +2364,7 @@ impl ParaVizApp {
 
 
     // Filter jobs temporarily hide actors while they evaluate. Save the intended visibility.
-    fn history_snapshot(&mut self) -> Result<PipelineState, SessionError> {
+    fn history_snapshot(&mut self) -> Result<HistoryState, SessionError> {
         #[cfg(not(target_arch = "wasm32"))]
         let original_visibility: Vec<_> = self.active_job.iter()
             .flat_map(|job| {
@@ -2297,7 +2376,7 @@ impl ParaVizApp {
                 Some((id, std::mem::replace(&mut node.style.visible, visible)))
             })
             .collect();
-        let result = self.session.state_snapshot();
+        let result = self.session.shared_state_snapshot();
         #[cfg(not(target_arch = "wasm32"))]
         for (id, visible) in original_visibility.into_iter().rev() {
             if let Ok(node) = self.session.node_mut(id) {
@@ -2330,8 +2409,8 @@ impl ParaVizApp {
         self.push_undo_snapshot();
     }
 
-    fn restore_history(&mut self, snapshot: &PipelineState) -> Result<PipelineState, SessionError> {
-        let restored = ParaViz::from_state_snapshot(snapshot.clone())?;
+    fn restore_history(&mut self, snapshot: &HistoryState) -> Result<HistoryState, SessionError> {
+        let restored = ParaViz::from_shared_state_snapshot(snapshot.clone())?;
         let current = self.history_snapshot()?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(job) = self.active_job.take() {
@@ -2408,6 +2487,7 @@ impl ParaVizApp {
         self.execute_modal_action(action);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn open_picked_scientific_file(&mut self, p: PathBuf) {
         if is_raw_volume_ext(&p) {
             self.modal = Some(AppModal::RawVolume(RawVolumeModalState::with_path(
@@ -2597,7 +2677,7 @@ impl ParaVizApp {
                     UpdateStatus::Checking | UpdateStatus::Downloading { .. }
                 )
             {
-                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(Duration::from_millis(40));
             }
         }
 
@@ -3054,14 +3134,6 @@ impl ParaVizApp {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn inspect_file_time_steps(path: &Path, reader: paraviz::io::DatasetReader) -> Vec<f64> {
-    paraviz::io::VtkFileSource::with_reader(path, reader)
-        .request_information()
-        .time_steps
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3115,6 +3187,7 @@ mod tests {
             cancel_flag: cancel_flag.clone(),
             cancel_node_to_remove: None,
             restore_visibility: vec![(filter, true)],
+            config_on_success: None,
         });
         app.worker_tx.send(WorkerCompletion {
             job_id,
@@ -3140,6 +3213,47 @@ mod tests {
         let node = app.session.node(filter).unwrap();
         assert_eq!(node.filter_config.as_ref(), Some(&changed));
         assert!(node.style.visible);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancelling_a_filter_edit_leaves_the_last_committed_config_and_dataset() {
+        let gpu = WebGpuRenderer::new_headless().expect("headless GPU");
+        let device = gpu.device().clone();
+        let renderer =
+            egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
+        let mut app = ParaVizApp::new_headless(
+            device,
+            gpu.queue().clone(),
+            Arc::new(egui::epaint::mutex::RwLock::new(renderer)),
+            &egui::Context::default(),
+        );
+        let source = app.session.add_dataset("Mesh", sample_dataset());
+        let old = FilterConfig::Transform(TransformFilter::default());
+        let filter = app
+            .session
+            .add_filter_cfg("Transform", source, old.clone())
+            .unwrap();
+        app.session.show(filter);
+        let initial = app.session.evaluate(filter).unwrap();
+        app.apply_filter_update(
+            filter,
+            FilterConfig::Transform(TransformFilter {
+                translation: [1.0, 0.0, 0.0],
+                ..Default::default()
+            }),
+        );
+        app.cancel_active_job(true);
+        app.poll_worker_jobs();
+        assert_eq!(
+            app.session.node(filter).unwrap().filter_config.as_ref(),
+            Some(&old)
+        );
+        assert!(app.session.node(filter).unwrap().style.visible);
+        assert!(Arc::ptr_eq(
+            &initial,
+            &app.session.evaluate(filter).unwrap()
+        ));
     }
 
     #[test]

@@ -23,13 +23,6 @@ impl PartialEq for EmbeddedSource {
 }
 
 impl EmbeddedSource {
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new(frames: Vec<EmbeddedFrame>) -> Self {
-        Self {
-            frames: frames.into(),
-        }
-    }
-
     pub(crate) fn validate(&self) -> Result<(), PipelineError> {
         if let [EmbeddedFrame { time: None, .. }] = &*self.frames {
             return Ok(());

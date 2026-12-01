@@ -401,3 +401,32 @@ fn cli_render_time_annotation_flag() {
     let _ = std::fs::remove_file(&vtp_path);
     let _ = std::fs::remove_file(&png_path);
 }
+
+#[test]
+fn cli_info_json_preserves_array_types_and_domains() {
+    let path = temp_file("vti");
+    let mut image = paraviz::core::ImageData::new([2; 3], [0.0; 3], [1.0; 3]);
+    image
+        .point_data
+        .set_scalars(paraviz::core::DataArray::scalars_f64("p", vec![3.25; 8]));
+    paraviz::io::write_dataset(&path, &paraviz::core::DataSet::ImageData(image)).unwrap();
+    let output = Command::new(paraviz_bin())
+        .arg("info")
+        .arg(&path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(path);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(info["dataset"]["points"], 8);
+    assert_eq!(info["dataset"]["point_data"][0]["type"], "Float64");
+    assert_eq!(
+        info["dataset"]["point_data"][0]["range"],
+        serde_json::json!([3.25, 3.25])
+    );
+}

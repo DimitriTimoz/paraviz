@@ -24,6 +24,10 @@ Drag and drop any supported scientific dataset (`.vtk`, `.vtp`, `.vti`, `.vtu`, 
 
 ---
 
+### Browser file support
+
+The browser opens self-contained VTK Legacy, VTK XML (`.vti`, `.vtp`, `.vtu`, `.vtr`, `.vts`), STL, OBJ, PLY, CSV/TSV, GLB, PNG, BMP, Netpbm, NIfTI, and embedded project JSON. Use the desktop Studio for input collections and companion files, including PVD and partitioned VTK XML. Browser filters run on the web application thread.
+
 ## 2. Studio Controls Reference
 
 ### Top Menu & Toolbar
@@ -154,7 +158,10 @@ cargo run -p paraviz-app -- render volume.vti -o iso.png \
 ### `info` — Print dataset metadata & array ranges
 ```bash
 cargo run -p paraviz-app -- info mesh.vtkhdf
+cargo run -p paraviz-app -- info mesh.vtkhdf --json
 ```
+
+The JSON form includes the resolved reader, bounds, counts, point/cell/field array metadata and nested blocks. Render errors identify the filter stage when a filter chain fails.
 
 ### `convert` — Convert between scientific and 3D formats
 Supported output extensions: `.vtk`, `.vtp`, `.vti`, `.vtu`, `.stl`, `.obj`, `.ply`, `.csv`, `.glb`, `.html`.

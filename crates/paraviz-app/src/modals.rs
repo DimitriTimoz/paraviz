@@ -1287,11 +1287,6 @@ pub fn native_pick_scientific_file(start_dir: Option<&Path>) -> Option<PathBuf> 
     dlg.pick_file()
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn native_pick_scientific_file(_start_dir: Option<&Path>) -> Option<PathBuf> {
-    None
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 pub fn native_pick_state_file(start_dir: Option<&Path>) -> Option<PathBuf> {
     let mut dlg = rfd::FileDialog::new()
@@ -1302,11 +1297,6 @@ pub fn native_pick_state_file(start_dir: Option<&Path>) -> Option<PathBuf> {
         dlg = dlg.set_directory(dir);
     }
     dlg.pick_file()
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn native_pick_state_file(_start_dir: Option<&Path>) -> Option<PathBuf> {
-    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1354,7 +1344,8 @@ pub fn spawn_wasm_open_dialog(
             dlg = dlg.set_title("Open File").add_filter(
                 "ParaViz Files",
                 &[
-                    "json", "vtp", "vtu", "vti", "vtk", "stl", "obj", "ply", "csv",
+                    "json", "vtp", "vtu", "vti", "vtr", "vts", "vtk", "stl", "obj", "ply", "csv",
+                    "tsv", "glb", "png", "bmp", "ppm", "pgm", "pbm", "nii", "nii.gz",
                 ],
             );
         }

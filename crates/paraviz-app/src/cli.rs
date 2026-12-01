@@ -1,3 +1,4 @@
+use crate::app::format_memory_bytes;
 use paraviz::io::{read_dataset, write_dataset};
 use paraviz::prelude::*;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,7 @@ pub enum CliCommand {
     },
     Info {
         input: PathBuf,
+        json: bool,
     },
     Convert {
         input: PathBuf,
@@ -51,7 +53,7 @@ USAGE:
     paraviz gui [file_or_state]
     paraviz demo <wavelet|vortex|gyroid|volume|superquadric> -o <out.png> [--width W] [--height H]
     paraviz render <input> -o <out.png> [OPTIONS]
-    paraviz info <input>
+    paraviz info <input> [--json]
     paraviz convert <input> <output>   (supports .vtk, .vtp, .vti, .vtu, .stl, .obj, .ply, .csv, .glb, .html)
     paraviz --help | -h
     paraviz --version | -V
@@ -117,14 +119,17 @@ where
         }
         "demo" => parse_demo_args(&rest[1..]),
         "render" => parse_render_args(&rest[1..]),
-        "info" => {
-            if rest.len() != 2 {
-                return Err("Usage: paraviz info <input>".into());
-            }
-            Ok(CliCommand::Info {
-                input: PathBuf::from(&rest[1]),
-            })
-        }
+        "info" => match &rest[1..] {
+            [input] => Ok(CliCommand::Info {
+                input: PathBuf::from(input),
+                json: false,
+            }),
+            [input, flag] if flag == "--json" => Ok(CliCommand::Info {
+                input: PathBuf::from(input),
+                json: true,
+            }),
+            _ => Err("Usage: paraviz info <input> [--json]".into()),
+        },
         "convert" => {
             if rest.len() != 3 {
                 return Err("Usage: paraviz convert <input> <output>".into());
@@ -428,17 +433,7 @@ pub fn parse_camera_preset(s: &str) -> Result<CameraPreset, String> {
     }
 }
 
-pub fn format_memory_bytes(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.2} KB", bytes as f64 / 1024.0)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-    }
-}
+
 
 pub fn format_dataset_info(ds: &DataSet, path: &Path) -> String {
     let mut out = String::new();
@@ -495,6 +490,46 @@ pub fn format_dataset_info(ds: &DataSet, path: &Path) -> String {
     out
 }
 
+fn dataset_metadata(data: &DataSet) -> serde_json::Value {
+    let bounds = data.bounds();
+    let arrays = |field: Option<&paraviz::core::FieldData>| {
+        field
+            .into_iter()
+            .flat_map(|field| field.arrays())
+            .map(|array| {
+                let (min, max) = array.range(None);
+                serde_json::json!({
+                    "name": array.name,
+                    "type": array.data.scalar_type().vtk_name(),
+                    "components": array.num_components,
+                    "tuples": array.num_tuples(),
+                    "range": [min, max],
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let blocks = match data {
+        DataSet::MultiBlock(data) => data.blocks.iter().map(|(name, block)| {
+            serde_json::json!({ "name": name, "dataset": dataset_metadata(block) })
+        }).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    serde_json::json!({
+        "type": data.type_name(),
+        "points": data.num_points(),
+        "cells": data.num_cells(),
+        "bounds": if bounds.is_valid() {
+            Some([bounds.min.to_array(), bounds.max.to_array()])
+        } else {
+            None
+        },
+        "point_data": arrays(data.point_data()),
+        "cell_data": arrays(data.cell_data()),
+        "field_data": arrays(data.field_data()),
+        "blocks": blocks,
+    })
+}
+
 pub fn run_headless_command(cmd: CliCommand) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         CliCommand::Help => {
@@ -549,17 +584,34 @@ pub fn run_headless_command(cmd: CliCommand) -> Result<(), Box<dyn std::error::E
                 .unwrap_or_default();
 
             let mut pv = if ext == "json" {
-                let json = std::fs::read_to_string(&input)?;
-                ParaViz::load_state_json(&json)?
+                if !filters.is_empty() {
+                    return Err(
+                        "--filter requires a dataset input with an unambiguous active node".into(),
+                    );
+                }
+                ParaViz::load_project(&input).map_err(|error| {
+                    format!("Could not restore project '{}': {error}", input.display())
+                })?
             } else {
                 let mut session = ParaViz::new();
-                let mut active_id = session.open(&input)?;
-                for spec in &filters {
-                    let cfg = parse_cli_filter(spec)?;
+                let mut active_id = session
+                    .open(&input)
+                    .map_err(|error| format!("Could not open '{}': {error}", input.display()))?;
+                for (index, spec) in filters.iter().enumerate() {
+                    let step = index + 1;
+                    let cfg = parse_cli_filter(spec)
+                        .map_err(|error| format!("Filter {step} ({spec}): {error}"))?;
                     session.hide(active_id);
-                    active_id = session.add_filter_cfg(cfg.default_label(), active_id, cfg)?;
+                    active_id = session
+                        .add_filter_cfg(cfg.default_label(), active_id, cfg)
+                        .map_err(|error| format!("Filter {step} ({spec}): {error}"))?;
+                    session
+                        .evaluate(active_id)
+                        .map_err(|error| format!("Filter {step} ({spec}): {error}"))?;
                 }
-                let ds = session.evaluate(active_id)?;
+                let ds = session
+                    .evaluate(active_id)
+                    .map_err(|error| format!("Pipeline evaluation: {error}"))?;
                 let handle = session.show(active_id);
                 let handle = if let Some(r) = repr {
                     handle.representation(r)
@@ -579,6 +631,9 @@ pub fn run_headless_command(cmd: CliCommand) -> Result<(), Box<dyn std::error::E
                     } else if ds.cell_data().and_then(|c| c.get(&arr)).is_some() {
                         handle.color_by_cell(arr);
                     } else {
+                        eprintln!(
+                            "Warning: color array '{arr}' is absent from the evaluated dataset"
+                        );
                         handle.color_by_point(arr);
                     }
                 }
@@ -663,9 +718,20 @@ pub fn run_headless_command(cmd: CliCommand) -> Result<(), Box<dyn std::error::E
             }
             Ok(())
         }
-        CliCommand::Info { input } => {
-            let ds = read_dataset(&input)?;
-            print!("{}", format_dataset_info(&ds, &input));
+        CliCommand::Info { input, json } => {
+            let (ds, reader) =
+                paraviz::io::read_dataset_with_reader(&input, paraviz::io::DatasetReader::Auto)
+                    .map_err(|error| {
+                        format!("Info could not read '{}': {error}", input.display())
+                    })?;
+            if json {
+                let info = serde_json::json!({
+                    "path": input, "reader": reader.short_name(), "dataset": dataset_metadata(&ds)
+                });
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                print!("{}", format_dataset_info(&ds, &input));
+            }
             Ok(())
         }
         CliCommand::Convert { input, output } => {

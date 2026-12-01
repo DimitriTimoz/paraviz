@@ -711,9 +711,7 @@ impl ParaVizApp {
                         ui.horizontal(|ui| {
                             ui.label("Time:");
                             if ui.small_button("|<").clicked() {
-                                self.session.set_time(steps[0]);
-                                self.clear_stats_caches();
-                                self.invalidate_viewport();
+                                self.set_active_time(steps[0]);
                             }
                             if ui.small_button("<").clicked() {
                                 self.step_time(-1);
@@ -726,9 +724,7 @@ impl ParaVizApp {
                                 self.step_time(1);
                             }
                             if ui.small_button(">|").clicked() {
-                                self.session.set_time(*steps.last().unwrap());
-                                self.clear_stats_caches();
-                                self.invalidate_viewport();
+                                self.set_active_time(*steps.last().unwrap());
                             }
                             let min_t = steps[0];
                             let max_t = *steps.last().unwrap();
@@ -742,9 +738,7 @@ impl ParaVizApp {
                                     )
                                     .changed()
                                 {
-                                    self.session.set_time(t);
-                                    self.clear_stats_caches();
-                                    self.invalidate_viewport();
+                                    self.set_active_time(t);
                                 }
                             } else {
                                 ui.label(format!("{t:.3}"));

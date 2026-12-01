@@ -27,9 +27,21 @@ Equivalent to `vtkAlgorithm` and `vtkExecutive`, `paraviz_core::PipelineGraph` m
 ```
 
 1. **Metadata Pass (`request_information`)**: Sources advertise `PipelineInfo` (time steps, current time, optional bounds) without allocating heavy buffers.
-2. **Dirty Propagation**: Calling `update_source` or `update_filter` (or changing `ParaViz::set_time`) invalidates the modified node and all downstream dependents.
-3. **Pull Evaluation & Caching (`update`)**: Calling `graph.update(id, time)` or `pv.evaluate(id)` traverses upstream dependencies recursively, executes only dirty nodes, and caches `Arc<DataSet>` outputs so shared upstream nodes evaluate once per frame/timestep.
-4. **Zero-Copy In-Memory Path**: `Source::execute_arc` avoids cloning large in-memory datasets such as `InMemorySource`.
+2. **Dirty propagation.** A source or filter edit invalidates its downstream branch. Results carry their evaluation time. A temporal reduction over an advertised series shares its result across playback times.
+3. **Demand-driven cache.** A valid output returns its shared dataset immediately. On a cold evaluation, shared upstream nodes evaluate once for that time, even when several branches use them.
+4. **Shared data.** The pipeline, project history, and Python snapshots can retain the same immutable dataset. Embedded project export writes a frame at a time.
+5. **Desktop workers.** The worker queue runs one operation and keeps the latest pending request. Filter edits use a trial graph, then commit the configuration and evaluated output together. Contour and resampling check cancellation between tiles. Other stages check it at their boundaries.
+
+### Measure performance
+
+Run the GPU pipeline and scaling benchmarks in release mode.
+
+```bash
+cargo run --release --example benchmark_pipeline
+cargo run --release --example benchmark_pipeline -- --scaling
+```
+
+The first command reports Wavelet generation, CPU and GPU contour extraction, and warm 720p offscreen rendering with RGBA readback. The second reports medians for grid resampling, normals on disjoint triangles, and cached branch convergence. Record the machine and GPU backend when comparing runs. For Studio release checks, also record the p95 frame time in one and four panes, peak RSS, and import/export throughput on representative datasets.
 
 ---
 

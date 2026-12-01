@@ -89,6 +89,8 @@ ParaViz rethinks the everyday scientific visualization experience from the groun
 
 ---
 
+Run the [release benchmarks](docs/architecture.md#measure-performance) to measure contour extraction, offscreen rendering, and scaling on your hardware.
+
 ## Supported Formats
 
 - **VTK & Time Series**: `.vtk`, `.vtp`, `.vti`, `.vtu`, `.vtr`, `.vts`, `.vtm`, `.pvtp`/`.pvti`/`.pvtu`/`.pvtr`/`.pvts`, `.pvd`, `.series`, `.vtkhdf`

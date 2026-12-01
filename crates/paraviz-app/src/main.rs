@@ -1,5 +1,6 @@
 mod app;
 mod charts;
+#[cfg(not(target_arch = "wasm32"))]
 mod cli;
 mod modals;
 mod theme;

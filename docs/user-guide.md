@@ -80,10 +80,11 @@ Each pane displays a compact header bar with:
 
 ## 4. Background Asynchronous Loading & Cancellation
 
-On desktop builds (`#[cfg(not(target_arch = "wasm32"))]`), heavy file parsing (`read_dataset_with_reader`, `read_raw_volume_with_type`, time-step inspection) and computationally heavy pipeline filter evaluations run on a **background worker thread**:
-- The GUI stays responsive at 60+ FPS for camera navigation, layout changes, and UI interaction while large datasets load or compute.
-- When a job is active, a floating progress pill appears displaying a spinner, job description, elapsed time in seconds, and a **Cancel** button.
-- Clicking **Cancel** cooperatively aborts acceptance of the in-flight worker job and discards stale results safely if a new file open or parameter change supersedes it.
+On desktop, file loads and filter trials run on a background worker. The queue keeps the latest pending job while the current job finishes or reaches a cancellation checkpoint.
+
+- The progress pill shows the operation and provides **Cancel**.
+- A filter edit keeps using its last successful configuration and output until the new result is ready. Cancelling an edit keeps that result and configuration. Cancelling the addition of a new filter removes the pending node.
+- Contour and resampling check for cancellation between tiles. Other operations may finish their current stage in the background before the next queued operation starts.
 
 ---
 

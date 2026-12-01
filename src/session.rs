@@ -18,9 +18,8 @@ use paraviz_filters::{
     WarpByScalarFilter, WarpByVectorFilter,
 };
 use paraviz_io::{
-    read_dataset, read_raw_volume, write_animated_gif, write_dataset, write_glb,
-    write_html_viewer, write_html_viewer_ab, DatasetReader, IoError, PvdSeriesSource,
-    RawVolumeDescriptor, VtkFileSource,
+    DatasetReader, IoError, PvdSeriesSource, RawVolumeDescriptor, VtkFileSource, read_dataset,
+    read_raw_volume, write_dataset, write_glb, write_html_viewer, write_html_viewer_ab,
 };
 use paraviz_render::{
     pick_scene, ActorStyle, Camera, CameraPreset, ColorBy, GpuContourEngine, PickResult,
@@ -114,6 +113,12 @@ pub enum SourceConfig {
     Embedded(EmbeddedSource),
 }
 
+fn is_pvd_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pvd"))
+}
+
 impl SourceConfig {
     /// Human-readable default label for the pipeline browser.
     pub fn default_label(&self) -> String {
@@ -158,7 +163,14 @@ impl SourceConfig {
             Self::Superquadric(s) => Box::new(s.clone()),
             Self::Gyroid(s) => Box::new(s.clone()),
             Self::PointCloud(s) => Box::new(s.clone()),
+            Self::File(p) if is_pvd_path(p) => Box::new(PvdSeriesSource::new(p)?),
             Self::File(p) => Box::new(VtkFileSource::new(p)),
+            Self::FileWithReader { path, reader }
+                if matches!(reader, DatasetReader::Auto | DatasetReader::VtkXml)
+                    && is_pvd_path(path) =>
+            {
+                Box::new(PvdSeriesSource::new(path)?)
+            }
             Self::FileWithReader { path, reader } => {
                 Box::new(VtkFileSource::with_reader(path, *reader))
             }
@@ -510,8 +522,8 @@ pub enum ProjectPathBase {
 
 /// Serializable snapshot of a [`ParaViz`] pipeline, styles, and camera.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PipelineState {
-    pub nodes: Vec<SerializedNode>,
+pub struct PipelineState<D = DataSet, C = SourceConfig> {
+    pub nodes: Vec<SerializedNode<D, C>>,
     pub camera: Camera,
     pub settings: SceneSettings,
     pub time: f64,
@@ -521,7 +533,7 @@ pub struct PipelineState {
     pub project_path_base: Option<ProjectPathBase>,
 }
 
-impl PipelineState {
+impl<D, C> PipelineState<D, C> {
     pub(crate) fn validate_size(&self) -> Result<(), SessionError> {
         const MAX_SESSION_NODES: usize = 10_000;
         if self.nodes.len() > MAX_SESSION_NODES {
@@ -534,14 +546,15 @@ impl PipelineState {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SerializedNode {
+#[serde(bound(deserialize = "D: Deserialize<'de>, C: Deserialize<'de>"))]
+pub struct SerializedNode<D = DataSet, C = SourceConfig> {
     pub id: u64,
     pub name: String,
     pub parent: Option<u64>,
-    pub source: Option<SourceConfig>,
+    pub source: Option<C>,
     pub filter: Option<FilterConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custom_dataset: Option<DataSet>,
+    pub custom_dataset: Option<D>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_filter: Option<MultiFilterConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -647,10 +660,18 @@ impl ParaViz {
         Ok(id)
     }
 
-    /// Wraps an in-memory [`DataSet`] as a pipeline source node.
+    /// Wraps an in-memory dataset as a pipeline source node.
     pub fn add_dataset(&mut self, label: impl Into<String>, dataset: DataSet) -> NodeId {
+        self.add_shared_dataset(label, Arc::new(dataset))
+    }
+
+    /// Adds an immutable shared dataset without copying its arrays.
+    pub fn add_shared_dataset(
+        &mut self,
+        label: impl Into<String>,
+        dataset: Arc<DataSet>,
+    ) -> NodeId {
         let name = label.into();
-        let dataset = Arc::new(dataset);
         let src = InMemorySource {
             label: name.clone(),
             dataset: Arc::clone(&dataset),
@@ -677,7 +698,7 @@ impl ParaViz {
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        let cfg = if ext == "pvd" && reader == DatasetReader::Auto {
+        let cfg = if ext == "pvd" && matches!(reader, DatasetReader::Auto | DatasetReader::VtkXml) {
             SourceConfig::PvdSeries(path)
         } else if reader == DatasetReader::Auto {
             SourceConfig::File(path)
@@ -703,7 +724,7 @@ impl ParaViz {
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        let cfg = if ext == "pvd" && reader == DatasetReader::Auto {
+        let cfg = if ext == "pvd" && matches!(reader, DatasetReader::Auto | DatasetReader::VtkXml) {
             SourceConfig::PvdSeries(path)
         } else if reader == DatasetReader::Auto {
             SourceConfig::File(path)
@@ -813,6 +834,23 @@ impl ParaViz {
         node.time_steps = info.time_steps;
         self.invalidate_subtree(id);
         Ok(())
+    }
+
+    /// Prepares an isolated trial evaluation of a filter configuration.
+    /// The caller can commit the configuration and seed the result after evaluation succeeds.
+    pub fn prepare_filter_evaluation(
+        &self,
+        id: NodeId,
+        config: &FilterConfig,
+    ) -> Result<PipelineGraph, SessionError> {
+        let mut graph = self.graph.fork_upstream(id)?;
+        if let Some(parent) = self.graph.parent(id)
+            && let Some(data) = self.node(parent)?.dataset()
+        {
+            graph.seed_cached_output(parent, Arc::clone(data), self.time)?;
+        }
+        graph.update_filter(id, config.build_filter())?;
+        Ok(graph)
     }
 
     /// Updates an existing configurable filter node and invalidates downstream caches.
@@ -944,6 +982,7 @@ impl ParaViz {
         dataset: Arc<DataSet>,
         time: f64,
     ) -> Result<(), SessionError> {
+        self.invalidate_subtree(id);
         self.graph.seed_cached_output(id, dataset.clone(), time)?;
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             if !node.auto_styled {
@@ -1093,15 +1132,20 @@ impl ParaViz {
         let count = frames.max(1);
         let saved_cam = self.camera.clone();
         let step_rad = std::f32::consts::TAU / (count as f32);
-        let mut rgba_frames = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            rgba_frames.push(self.render_rgba(width, height)?);
-            self.camera.orbit(step_rad, 0.0);
-        }
+        let result = self.render_gif_frames(
+            path.as_ref(),
+            width,
+            height,
+            count as usize,
+            delay_ms,
+            |session, frame| {
+                if frame > 0 {
+                    session.camera.orbit(step_rad, 0.0);
+                }
+            },
+        );
         self.camera = saved_cam;
-        let delay_cs = (delay_ms / 10).max(1);
-        write_animated_gif(path, &rgba_frames, width, height, delay_cs)?;
-        Ok(())
+        result
     }
 
     /// Renders all advertised pipeline time steps and writes an animated GIF89a file to `path`.
@@ -1112,24 +1156,58 @@ impl ParaViz {
         height: u32,
         delay_ms: u16,
     ) -> Result<(), SessionError> {
-        let steps = self.all_time_steps();
+        let mut steps = self.all_time_steps();
         let saved_time = self.time;
-        let mut rgba_frames = if steps.is_empty() {
-            vec![self.render_rgba(width, height)?]
-        } else {
-            let mut out = Vec::with_capacity(steps.len());
-            for t in steps {
-                self.set_time(t);
-                out.push(self.render_rgba(width, height)?);
-            }
-            out
-        };
-        if rgba_frames.is_empty() {
-            rgba_frames.push(self.render_rgba(width, height)?);
+        if steps.is_empty() {
+            steps.push(saved_time);
         }
+        let result = self.render_gif_frames(
+            path.as_ref(),
+            width,
+            height,
+            steps.len(),
+            delay_ms,
+            |session, frame| session.set_time(steps[frame]),
+        );
         self.set_time(saved_time);
+        result
+    }
+
+    fn render_gif_frames(
+        &mut self,
+        path: &Path,
+        width: u32,
+        height: u32,
+        count: usize,
+        delay_ms: u16,
+        mut prepare: impl FnMut(&mut Self, usize),
+    ) -> Result<(), SessionError> {
+        use paraviz_io::gif::GifEncoder;
+        use std::io::BufWriter;
         let delay_cs = (delay_ms / 10).max(1);
-        write_animated_gif(path, &rgba_frames, width, height, delay_cs)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut file = {
+            let directory = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            tempfile::NamedTempFile::new_in(directory).map_err(IoError::from)?
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let output = file.as_file_mut();
+        #[cfg(target_arch = "wasm32")]
+        let output = std::fs::File::create(path).map_err(IoError::from)?;
+
+        let mut encoder =
+            GifEncoder::new(BufWriter::new(output), width, height, delay_cs, count > 1)?;
+        for frame in 0..count {
+            prepare(self, frame);
+            encoder.write_frame(&self.render_rgba(width, height)?)?;
+        }
+        drop(encoder.finish()?);
+        #[cfg(not(target_arch = "wasm32"))]
+        file.persist(path)
+            .map_err(|error| IoError::from(error.error))?;
         Ok(())
     }
 
@@ -1372,11 +1450,25 @@ impl ParaViz {
 
     /// Serializes the configurable pipeline nodes, custom in-memory datasets, styles, camera, and settings to JSON.
     pub fn save_state_json(&self) -> Result<String, SessionError> {
-        Ok(serde_json::to_string_pretty(&self.state_snapshot()?)?)
+        Ok(serde_json::to_string_pretty(
+            &self.shared_state_snapshot()?,
+        )?)
     }
 
-    /// Captures project state without encoding it as JSON. Embedded frames remain shared.
+    /// Captures project state with owned custom datasets.
     pub fn state_snapshot(&self) -> Result<PipelineState, SessionError> {
+        self.capture_state(|dataset| (**dataset).clone())
+    }
+
+    /// Captures a project snapshot backed by existing immutable dataset allocations.
+    pub fn shared_state_snapshot(&self) -> Result<PipelineState<Arc<DataSet>>, SessionError> {
+        self.capture_state(Arc::clone)
+    }
+
+    fn capture_state<D>(
+        &self,
+        capture: impl Fn(&Arc<DataSet>) -> D,
+    ) -> Result<PipelineState<D>, SessionError> {
         Ok(PipelineState {
             nodes: self
                 .nodes
@@ -1390,7 +1482,7 @@ impl ParaViz {
                             .or_else(|| n.cached_dataset.clone())
                             .or_else(|| self.graph.cached_output(n.id))
                             .ok_or_else(|| SessionError::UnsavedCustomNode(n.name.clone()))?;
-                        Some((*dataset).clone())
+                        Some(capture(&dataset))
                     } else {
                         None
                     };
@@ -1429,6 +1521,17 @@ impl ParaViz {
 
     /// Restores a session from a state snapshot with its file paths already resolved.
     pub fn from_state_snapshot(state: PipelineState) -> Result<Self, SessionError> {
+        Self::restore_state(state)
+    }
+
+    /// Reconstructs a session while sharing a snapshot's immutable datasets.
+    pub fn from_shared_state_snapshot(
+        state: PipelineState<Arc<DataSet>>,
+    ) -> Result<Self, SessionError> {
+        Self::restore_state(state)
+    }
+
+    fn restore_state<D: Into<Arc<DataSet>>>(state: PipelineState<D>) -> Result<Self, SessionError> {
         const MAX_PIPELINE_DEPTH: usize = 256;
         state.validate_size()?;
         if state.project_path_base.is_some() {
@@ -1468,7 +1571,7 @@ impl ParaViz {
                 let (inputs, depth) = resolve_inputs(&[old_parent])?;
                 (pv.add_filter_cfg(sn.name, inputs[0], flt)?, depth)
             } else if let Some(ds) = sn.custom_dataset {
-                (pv.add_dataset(sn.name, ds), 0)
+                (pv.add_shared_dataset(sn.name, ds.into()), 0)
             } else {
                 continue;
             };

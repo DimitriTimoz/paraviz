@@ -110,6 +110,10 @@ values or reconstruct the new multi-input state records.
 
 ---
 
+### Shared snapshots and filter trials
+
+Use `shared_state_snapshot` and `from_shared_state_snapshot` for undo history that shares in-memory volumes and meshes. The JSON state schema stays compatible with owned snapshots. `prepare_filter_evaluation` creates an independent graph for a trial edit. Evaluate it with `PipelineGraph::update_cancellable` when the caller provides a cancellation token.
+
 ## 2. Demo Presets (`DemoPreset`)
 
 Five ready-to-run scientific scenes are built into `DemoPreset`:
