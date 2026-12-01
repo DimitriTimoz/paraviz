@@ -68,6 +68,41 @@ jobs:
       - name: Run workspace test suite
         run: cargo test --workspace
 
+  python:
+    name: Python installed wheel
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/paraviz-py
+      - name: Build and exercise Python package
+        working-directory: crates/paraviz-py
+        run: |
+          python -m pip install "maturin>=1.7,<2" pytest
+          maturin build --locked --out dist
+          python -m pip install dist/*.whl
+          python -m pytest -ra -q
+
+  wasm:
+    name: Compile the browser target
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked -p paraviz-app --target wasm32-unknown-unknown
+
   security-audit:
     name: Security Audit (cargo-audit)
     runs-on: ubuntu-24.04

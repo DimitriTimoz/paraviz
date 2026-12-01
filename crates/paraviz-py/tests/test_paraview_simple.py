@@ -600,3 +600,37 @@ def test_fetched_numpy_arrays_are_writable():
     assert arr.flags.writeable
     out = np.nan_to_num(arr[:], 0.0)
     assert out.shape == arr.shape
+
+
+def test_fetch_snapshot_survives_pipeline_change_and_writable_range_is_fresh():
+    import numpy as np
+    from paraview.simple import Fetch, Wavelet
+
+    source = Wavelet(WholeExtent=[0, 2, 0, 2, 0, 2])
+    old = Fetch(source)
+    source.WholeExtent = [0, 3, 0, 3, 0, 3]
+    assert Fetch(source).GetNumberOfPoints() == 64
+    array = old.PointData["RTData"]
+    pixels = np.array(array, copy=False)
+    assert pixels.shape == (27,)
+    pixels[:] = 42
+    assert array.GetRange() == [42, 42]
+    assert old.GetPoints().GetData().GetNumberOfTuples() == 27
+
+
+def test_strict_compatibility_rejects_ignored_and_unknown_properties():
+    from paraview.simple import LoadPlugin, SetStrictCompatibility, Sphere, Threshold
+
+    proxy = Threshold(Input=Sphere())
+    SetStrictCompatibility(True)
+    try:
+        with pytest.raises(NotImplementedError, match="SelectedComponent"):
+            proxy.SelectedComponent = 2
+        with pytest.raises(AttributeError, match="Typo"):
+            proxy.Typo = 10
+        with pytest.raises(NotImplementedError, match="plugins"):
+            LoadPlugin("example")
+        proxy.LowerThreshold = 0.125
+        assert proxy.LowerThreshold == 0.125
+    finally:
+        SetStrictCompatibility(False)

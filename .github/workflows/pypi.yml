@@ -6,6 +6,9 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   sdist:
     runs-on: ubuntu-latest
@@ -14,14 +17,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Build sdist (PEP 517, applies shim patch)
+      - name: Build source distribution
         run: |
-          pip install build
+          python -m pip install build
           python -m build crates/paraviz-py --sdist --outdir dist
-      - name: Publish sdist
-        env:
-          MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-        run: pip install maturin && maturin upload --skip-existing dist/*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
   wheels:
     strategy:
@@ -35,10 +39,40 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Publish wheel
+      - name: Install Linux GPU fallback
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+      - name: Build and verify wheel
+        shell: bash
+        working-directory: crates/paraviz-py
+        run: |
+          python -m pip install "maturin>=1.7,<2" pytest
+          maturin build --release --locked --out dist
+          python -m pip install dist/*.whl
+          python -m pytest -ra -q
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-wheel-${{ matrix.os }}
+          path: crates/paraviz-py/dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    needs: [sdist, wheels]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-*
+          path: dist
+          merge-multiple: true
+      - name: Publish verified artifacts
         env:
           MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         run: |
-          pip install maturin
-          maturin publish --no-sdist --skip-existing
-        working-directory: crates/paraviz-py
+          python -m pip install "maturin>=1.7,<2"
+          maturin upload --skip-existing dist/*.whl dist/*.tar.gz

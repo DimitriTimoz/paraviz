@@ -37,10 +37,10 @@ class DataArrayView:
         self._name = name
         self._ncomp = int(num_components)
         self._dtype = dtype
-        self._data = bytearray(data)
+        self._data = data if isinstance(data, bytearray) else bytearray(data)
         itemsize = _np.dtype(_NUMPY_DTYPES[dtype]).itemsize
         self._num_tuples = int(num_tuples) if num_tuples is not None else len(self._data) // (itemsize * self._ncomp)
-        self._range = list(rng) if rng is not None else None
+
 
     # -- vtkDataArray API ---------------------------------------------------
     def GetName(self):
@@ -53,12 +53,13 @@ class DataArrayView:
         return self._num_tuples
 
     def GetRange(self, component=0):
-        if self._range is not None and self._ncomp == 1:
-            return list(self._range)
         a = self.to_numpy()
         if a.ndim == 2:
-            a = a[:, component]
-        return [float(a.min()), float(a.max())]
+            a = _np.linalg.norm(a, axis=1) if component == -1 else a[:, component]
+        finite = a[_np.isfinite(a)]
+        if not len(finite):
+            return [0.0, 0.0]
+        return [float(finite.min()), float(finite.max())]
 
     @property
     def shape(self):
@@ -75,9 +76,13 @@ class DataArrayView:
             a = a.reshape(-1, self._ncomp)
         return a
 
-    def __array__(self, dtype=None):
+    def __array__(self, dtype=None, copy=None):
         a = self.to_numpy()
-        return a.astype(dtype) if dtype is not None else a
+        if dtype is not None and _np.dtype(dtype) != a.dtype:
+            if copy is False:
+                raise ValueError("A dtype change requires copying")
+            return a.astype(dtype)
+        return a.copy() if copy is True else a
 
     def __len__(self):
         return self._num_tuples
@@ -106,17 +111,15 @@ def numpy_to_vtk(arr, deep=False, array_type=None):
         a = a.astype(_np.float64)
         dtype = "float64"
     ncomp = a.shape[1] if a.ndim > 1 else 1
-    data = a.tobytes() if deep else a.tobytes()
+    data = bytearray(memoryview(a).cast("B"))
     return DataArrayView("", ncomp, dtype, data, num_tuples=a.shape[0])
 
 
 class FieldDataView:
     """VTK `vtkFieldData`-like view over one attribute association (POINTS/CELLS)."""
 
-    def __init__(self, sess, node_id, block, assoc, meta):
-        self._sess = sess
-        self._node_id = node_id
-        self._block = block
+    def __init__(self, snapshot, assoc, meta):
+        self._snapshot = snapshot
         self._assoc = assoc  # "POINTS" | "CELLS"
         key = "point_data" if assoc == "POINTS" else "cell_data"
         self._field = meta.get(key, {})
@@ -124,8 +127,8 @@ class FieldDataView:
 
     def _fetch(self, name):
         a = self._arrays[name]
-        dtype, ncomp, data = self._sess.get_array_bytes(self._node_id, self._assoc, name, self._block)
-        return DataArrayView(name, ncomp, dtype, data, a["num_tuples"], a["range"])
+        dtype, ncomp, data = self._snapshot.get_array_bytes(self._assoc, name)
+        return DataArrayView(name, ncomp, dtype, data, a["num_tuples"])
 
     def __getitem__(self, name):
         if name not in self._arrays:
@@ -165,28 +168,27 @@ class FieldDataView:
 
 
 class PointsView:
-    def __init__(self, sess, node_id, block, num_points):
-        self._sess = sess
-        self._node_id = node_id
-        self._block = block
+    def __init__(self, snapshot, num_points):
+        self._snapshot = snapshot
         self._n = num_points
 
     def GetNumberOfPoints(self):
         return self._n
 
     def GetData(self):
-        n, data = self._sess.get_points_bytes(self._node_id, self._block)
+        n, data = self._snapshot.get_points_bytes()
         return DataArrayView("Points", 3, "float32", data, num_tuples=n)
 
 
 class CellsView:
-    def __init__(self, sess, node_id, block):
-        self._sess = sess
-        self._node_id = node_id
-        self._block = block
+    def __init__(self, snapshot):
+        self._snapshot = snapshot
+        self._buffers = None
 
     def _raw(self):
-        return self._sess.get_cells_bytes(self._node_id, self._block)
+        if self._buffers is None:
+            self._buffers = self._snapshot.get_cells_bytes()
+        return self._buffers
 
     @property
     def offsets(self):
@@ -207,20 +209,20 @@ class CellsView:
 class DataObject:
     """VTK `vtkDataObject`-like snapshot of an evaluated pipeline node (`Fetch(proxy)`)."""
 
-    def __init__(self, sess, node_id, block=None):
-        self._sess = sess
-        self._node_id = node_id
-        self._block = block
-        self._meta = _json.loads(sess.fetch_meta_json(node_id, block))
+    def __init__(self, session, node_id=None, block=None):
+        snapshot = session if node_id is None else session.fetch_snapshot(node_id)
+        self._snapshot = snapshot if block is None else snapshot.block(block)
+        self._meta = _json.loads(self._snapshot.meta_json(False))
+        self._meta_with_ranges = None
 
     # -- field data -----------------------------------------------------------
     @property
     def PointData(self):
-        return FieldDataView(self._sess, self._node_id, self._block, "POINTS", self._meta)
+        return FieldDataView(self._snapshot, "POINTS", self._meta)
 
     @property
     def CellData(self):
-        return FieldDataView(self._sess, self._node_id, self._block, "CELLS", self._meta)
+        return FieldDataView(self._snapshot, "CELLS", self._meta)
 
     def GetPointData(self):
         return self.PointData
@@ -230,10 +232,10 @@ class DataObject:
 
     # -- geometry ---------------------------------------------------------------
     def GetPoints(self):
-        return PointsView(self._sess, self._node_id, self._block, self._meta["num_points"])
+        return PointsView(self._snapshot, self._meta["num_points"])
 
     def GetCells(self):
-        return CellsView(self._sess, self._node_id, self._block)
+        return CellsView(self._snapshot)
 
     def GetNumberOfPoints(self):
         return self._meta["num_points"]
@@ -259,14 +261,16 @@ class DataObject:
         return len(self._meta.get("blocks", []))
 
     def GetBlock(self, i):
-        return DataObject(self._sess, self._node_id, block=int(i))
+        return DataObject(self._snapshot.block(int(i)))
 
     def GetBlockName(self, i):
         return self._meta["blocks"][int(i)]
 
     @property
     def meta(self):
-        return self._meta
+        if self._meta_with_ranges is None:
+            self._meta_with_ranges = _json.loads(self._snapshot.meta_json(True))
+        return self._meta_with_ranges
 
     def __repr__(self):
         return f"<DataObject {self._meta['type']} points={self._meta['num_points']} cells={self._meta['num_cells']}>"

@@ -41,6 +41,15 @@ _scalar_bars = {}
 _luts = {}
 
 
+_strict_compatibility = False
+
+
+def SetStrictCompatibility(enabled=True):
+    """Raise for unsupported or unknown pipeline proxy properties."""
+    global _strict_compatibility
+    _strict_compatibility = bool(enabled)
+
+
 def _get_session():
     global _session
     if _session is None:
@@ -259,10 +268,6 @@ class _Proxy:
         if name in pm:
             self._apply_prop(name, value)
         else:
-            # Unknown property: accept and store (permissive), and also try a
-            # direct snake_case mapping into the config when it exists.
-            object.__setattr__(self, name, value)
-            self._props[name] = value
             try:
                 inner = self._inner()
                 key = _camel_to_snake(name)
@@ -271,8 +276,13 @@ class _Proxy:
                     cfg = self._get_cfg()
                     cfg[self._config_key] = inner
                     self._set_cfg(cfg)
+                elif _strict_compatibility:
+                    raise AttributeError(f"{type(self).__name__}.{name} is not a supported property")
             except Exception:
-                pass
+                if _strict_compatibility:
+                    raise
+            object.__setattr__(self, name, value)
+            self._props[name] = value
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -304,20 +314,29 @@ class _Proxy:
     def _apply_prop(self, name, value):
         pm = type(self)._prop_map
         entry = pm[name]
-        self._props[name] = value
         if entry is _IGNORE:
+            if _strict_compatibility:
+                raise NotImplementedError(f"{type(self).__name__}.{name} has no ParaViz implementation")
+            self._props[name] = value
             return
-        cfg = self._get_cfg()
-        inner = cfg[self._config_key] if self._config_key else cfg
-        if callable(entry) and not isinstance(entry, tuple):
-            entry(self, value, inner)
-        else:
-            path, conv = entry
-            v = conv(value, inner) if conv else value
-            _deep_set(inner, path, v)
-        if self._config_key:
-            cfg[self._config_key] = inner
-        self._set_cfg(cfg)
+        previous = self._props.copy()
+        self._props[name] = value
+        try:
+            cfg = self._get_cfg()
+            inner = cfg[self._config_key] if self._config_key else cfg
+            if callable(entry) and not isinstance(entry, tuple):
+                entry(self, value, inner)
+            else:
+                path, conv = entry
+                v = conv(value, inner) if conv else value
+                _deep_set(inner, path, v)
+            if self._config_key:
+                cfg[self._config_key] = inner
+            self._set_cfg(cfg)
+        except Exception:
+            self._props.clear()
+            self._props.update(previous)
+            raise
 
     # -- ParaView proxy API -------------------------------------------------
 
@@ -582,6 +601,8 @@ class _ImplicitFunctionProxy:
 
 
 def _slice_type(self, value, inner):
+    if _strict_compatibility and str(value) != "Plane":
+        raise NotImplementedError(f"Slice type {value!r} has no ParaViz implementation")
     if isinstance(value, _ImplicitFunctionProxy):
         self._props["SliceType"] = value
     else:
@@ -590,6 +611,8 @@ def _slice_type(self, value, inner):
 
 def _clip_type(self, value, inner):
     kind = value._kind if isinstance(value, _ImplicitFunctionProxy) else str(value)
+    if _strict_compatibility and kind not in ("Plane", "Sphere", "Box"):
+        raise NotImplementedError(f"Clip type {value!r} has no ParaViz implementation")
     if not isinstance(value, _ImplicitFunctionProxy):
         self._props["ClipType"] = _ImplicitFunctionProxy(self, "ClipType", kind)
     fn_ = inner.get("function", {})
@@ -2064,6 +2087,8 @@ def GetParaViewStateVersion():
 
 
 def LoadPlugin(*_a, **_kw):
+    if _strict_compatibility:
+        raise NotImplementedError("ParaView plugins cannot be loaded by ParaViz")
     return True
 
 
@@ -2098,7 +2123,7 @@ __all__ = (
         "DisplayProperties", "ColorTransferFunction", "PiecewiseFunction",
         "TransferFunction2D", "ScalarBar",
         "DataInformation", "ArrayInformation", "FieldInformation",
-        "Connect", "Disconnect", "ResetSession",
+        "Connect", "Disconnect", "ResetSession", "SetStrictCompatibility",
         "GetParaViewVersion", "GetParaViewStateVersion",
         "CreateLayout", "GetLayout", "GetLayouts", "GetLayoutByName",
         "RemoveLayout", "AssignViewToLayout",

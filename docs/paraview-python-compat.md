@@ -1,7 +1,7 @@
 # ParaView Python API compatibility (`paraview.simple`)
 
 The `paraviz` Python wheel (built from [`crates/paraviz-py`](../crates/paraviz-py)) bundles a
-**drop-in `paraview` package**. Once installed, stock ParaView Python scripts run unmodified:
+compatibility package for the supported `paraview.simple` subset. Scripts using that subset can keep the same imports:
 
 ```bash
 pip install paraviz          # or: cd crates/paraviz-py && maturin develop
@@ -83,7 +83,8 @@ directly, and `UpdatePipeline()` / `Render()` evaluate and render through WebGPU
   pts = vtk_to_numpy(data.GetPoints().GetData())  # shape (n_points, 3)
   ```
 
-  `numpy_to_vtk(arr)` is also provided, and array views support `np.asarray(arr)` directly.
+  `Fetch` holds the evaluated dataset across later changes to the pipeline or time. Each numeric view owns a writable copy. NumPy can view that copy without another allocation, and `GetRange()` reflects edits to that view.
+  `numpy_to_vtk(arr)` is also provided.
   See [`examples/paraview_fetch_demo.py`](../examples/paraview_fetch_demo.py).
 - **Time**: `GetAnimationScene()` with `AnimationTime`, `Play`, `Pause`, `GoToFirst`,
   `GoToLast`.
@@ -102,7 +103,7 @@ directly, and `UpdatePipeline()` / `Render()` evaluate and render through WebGPU
   (ANSYS `.cas/.dat`, STEP/IGES) remain out of scope — see
   [Differences from Classic ParaView](differences-from-paraview.md).
 - Properties that have no ParaViz equivalent are accepted and stored but ignored
-  (marked `_IGNORE` in the property maps), so scripts never crash on them.
+  (marked `_IGNORE` in the property maps). Call `SetStrictCompatibility(True)` to raise for unsupported and unknown pipeline properties and plugin loading. Use this mode to catch unsupported settings such as `Threshold.SelectedComponent` and `Slice.SliceOffsetValues` when porting a script.
 - `Render()` requires a WebGPU adapter (native GPU or software Vulkan). Check with
   `paraviz.Session.gpu_available()`.
 - The wheel installs top-level `paraview`, `vtk` and `vtkmodules` packages: use a dedicated

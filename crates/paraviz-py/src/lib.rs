@@ -9,7 +9,7 @@ use ::paraviz::core::colormap::ColorStop;
 use ::paraviz::prelude::*;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyByteArray, PyBytes};
 use std::sync::Arc;
 
 fn to_py_err<E: std::fmt::Display>(e: E) -> PyErr {
@@ -109,34 +109,37 @@ fn array_dtype(a: &ArrayData) -> &'static str {
 }
 
 /// Raw little-endian bytes of an [`ArrayData`] buffer.
-fn array_bytes(a: &ArrayData) -> Vec<u8> {
+fn array_bytes(a: &ArrayData) -> &[u8] {
     match a {
-        ArrayData::F32(v) => bytemuck::cast_slice(v).to_vec(),
-        ArrayData::F64(v) => bytemuck::cast_slice(v).to_vec(),
-        ArrayData::I8(v) => bytemuck::cast_slice(v).to_vec(),
-        ArrayData::I16(v) => bytemuck::cast_slice(v).to_vec(),
-        ArrayData::I32(v) => bytemuck::cast_slice(v).to_vec(),
-        ArrayData::I64(v) => bytemuck::cast_slice(v).to_vec(),
-        ArrayData::U8(v) => v.clone(),
-        ArrayData::U16(v) => bytemuck::cast_slice(v).to_vec(),
-        ArrayData::U32(v) => bytemuck::cast_slice(v).to_vec(),
-        ArrayData::U64(v) => bytemuck::cast_slice(v).to_vec(),
+        ArrayData::F32(v) => bytemuck::cast_slice(v),
+        ArrayData::F64(v) => bytemuck::cast_slice(v),
+        ArrayData::I8(v) => bytemuck::cast_slice(v),
+        ArrayData::I16(v) => bytemuck::cast_slice(v),
+        ArrayData::I32(v) => bytemuck::cast_slice(v),
+        ArrayData::I64(v) => bytemuck::cast_slice(v),
+        ArrayData::U8(v) => v,
+        ArrayData::U16(v) => bytemuck::cast_slice(v),
+        ArrayData::U32(v) => bytemuck::cast_slice(v),
+        ArrayData::U64(v) => bytemuck::cast_slice(v),
     }
 }
 
-fn field_json(fd: &FieldData) -> serde_json::Value {
+fn field_json(fd: &FieldData, include_ranges: bool) -> serde_json::Value {
     let arrays: Vec<serde_json::Value> = fd
         .arrays()
         .iter()
         .map(|a| {
-            let (rmin, rmax) = a.range(None);
-            serde_json::json!({
+            let mut array = serde_json::json!({
                 "name": a.name,
                 "components": a.num_components,
                 "dtype": array_dtype(&a.data),
                 "num_tuples": a.data.len() / a.num_components.max(1),
-                "range": [rmin, rmax],
-            })
+            });
+            if include_ranges {
+                let (min, max) = a.range(None);
+                array["range"] = serde_json::json!([min, max]);
+            }
+            array
         })
         .collect();
     serde_json::json!({
@@ -152,21 +155,58 @@ struct PySession {
     inner: ParaViz,
 }
 
-/// Evaluates a node and, for multi-block datasets, extracts one block.
-fn resolve_dataset(
-    inner: &mut ParaViz,
-    id: u64,
-    block: Option<usize>,
-) -> PyResult<Arc<DataSet>> {
-    let ds = inner.evaluate(NodeId(id)).map_err(to_py_err)?;
-    if let (DataSet::MultiBlock(mb), Some(b)) = (ds.as_ref(), block) {
-        let (_, blk) = mb
-            .blocks
-            .get(b)
-            .ok_or_else(|| PyRuntimeError::new_err(format!("block index {b} out of range")))?;
-        return Ok(Arc::new(blk.clone()));
+#[pyclass(name = "_DatasetSnapshot")]
+struct PyDatasetSnapshot {
+    root: Arc<DataSet>,
+    path: Vec<usize>,
+}
+
+impl PyDatasetSnapshot {
+    fn dataset(&self) -> &DataSet {
+        let mut current = self.root.as_ref();
+        for &index in &self.path {
+            let DataSet::MultiBlock(blocks) = current else {
+                unreachable!()
+            };
+            current = &blocks.blocks[index].1;
+        }
+        current
     }
-    Ok(ds)
+
+    fn from_session(inner: &mut ParaViz, id: u64, block: Option<usize>) -> PyResult<Self> {
+        let snapshot = Self {
+            root: inner.evaluate(NodeId(id)).map_err(to_py_err)?,
+            path: Vec::new(),
+        };
+        match block {
+            Some(index) if matches!(snapshot.dataset(), DataSet::MultiBlock(_)) => {
+                snapshot.block(index)
+            }
+            _ => Ok(snapshot),
+        }
+    }
+
+    fn array(&self, assoc: &str, name: &str) -> PyResult<&DataArray> {
+        let ds = self.dataset();
+        let field = match parse_association(assoc) {
+            AttributeAssociation::Cell => ds.cell_data(),
+            _ => ds.point_data(),
+        };
+        field
+            .and_then(|field| field.get(name))
+            .ok_or_else(|| PyRuntimeError::new_err(format!("no {assoc} array '{name}'")))
+    }
+
+    fn with_points<T>(&self, convert: impl FnOnce(&[[f32; 3]]) -> T) -> T {
+        match self.dataset() {
+            DataSet::PolyData(data) => convert(&data.points),
+            DataSet::UnstructuredGrid(data) => convert(&data.points),
+            DataSet::StructuredGrid(data) => convert(&data.points),
+            DataSet::ImageData(data) => convert(&data.all_points()),
+            DataSet::RectilinearGrid(data) => convert(&data.all_points()),
+            DataSet::MultiBlock(_) => convert(&[]),
+        }
+    }
 }
 
 #[pymethods]
@@ -397,17 +437,18 @@ impl PySession {
     // Opening files
     // ------------------------------------------------------------------
 
-    fn open(&mut self, path: &str) -> PyResult<u64> {
-        self.inner.open(path).map(|id| id.0).map_err(to_py_err)
+    fn open(&mut self, path: &str, py: Python<'_>) -> PyResult<u64> {
+        py.detach(|| self.inner.open(path))
+            .map(|id| id.0)
+            .map_err(to_py_err)
     }
 
     /// Opens a file with an explicit reader name (e.g. "VtkXml", "OpenFoam", "auto").
-    fn open_with_reader(&mut self, path: &str, reader: &str) -> PyResult<u64> {
+    fn open_with_reader(&mut self, path: &str, reader: &str, py: Python<'_>) -> PyResult<u64> {
         let reader = parse_reader(reader).ok_or_else(|| {
             PyRuntimeError::new_err(format!("unknown reader '{reader}'"))
         })?;
-        self.inner
-            .open_with_reader(path, reader)
+        py.detach(|| self.inner.open_with_reader(path, reader))
             .map(|id| id.0)
             .map_err(to_py_err)
     }
@@ -416,19 +457,18 @@ impl PySession {
     // Pipeline evaluation & time
     // ------------------------------------------------------------------
 
-    fn update_pipeline_node(&mut self, id: u64) -> PyResult<()> {
-        self.inner
-            .evaluate(NodeId(id))
+    fn update_pipeline_node(&mut self, id: u64, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.inner.evaluate(NodeId(id)))
             .map(|_| ())
             .map_err(to_py_err)
     }
 
-    fn update_visible(&mut self) -> PyResult<()> {
-        self.inner.update_visible().map_err(to_py_err)
+    fn update_visible(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.inner.update_visible()).map_err(to_py_err)
     }
 
-    fn update_all(&mut self) -> PyResult<()> {
-        self.inner.update_all().map_err(to_py_err)
+    fn update_all(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.inner.update_all()).map_err(to_py_err)
     }
 
     fn set_time(&mut self, time: f64) {
@@ -587,9 +627,8 @@ impl PySession {
     // Rendering
     // ------------------------------------------------------------------
 
-    fn render_png(&mut self, path: &str, width: u32, height: u32) -> PyResult<()> {
-        self.inner
-            .render_png(path, width, height)
+    fn render_png(&mut self, path: &str, width: u32, height: u32, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.inner.render_png(path, width, height))
             .map_err(to_py_err)
     }
 
@@ -600,9 +639,8 @@ impl PySession {
         height: u32,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let rgba = self
-            .inner
-            .render_rgba(width, height)
+        let rgba = py
+            .detach(|| self.inner.render_rgba(width, height))
             .map_err(to_py_err)?;
         Ok(PyBytes::new(py, &rgba))
     }
@@ -670,10 +708,13 @@ impl PySession {
         height: u32,
         frames: u32,
         delay_ms: u16,
+        py: Python<'_>,
     ) -> PyResult<()> {
-        self.inner
-            .render_turntable_gif(path, width, height, frames, delay_ms)
-            .map_err(to_py_err)
+        py.detach(|| {
+            self.inner
+                .render_turntable_gif(path, width, height, frames, delay_ms)
+        })
+        .map_err(to_py_err)
     }
 
     fn render_timeseries_gif(
@@ -682,10 +723,13 @@ impl PySession {
         width: u32,
         height: u32,
         delay_ms: u16,
+        py: Python<'_>,
     ) -> PyResult<()> {
-        self.inner
-            .render_timeseries_gif(path, width, height, delay_ms)
-            .map_err(to_py_err)
+        py.detach(|| {
+            self.inner
+                .render_timeseries_gif(path, width, height, delay_ms)
+        })
+        .map_err(to_py_err)
     }
 
     // ------------------------------------------------------------------
@@ -777,40 +821,16 @@ impl PySession {
     // Fetch (client-side dataset access, `paraview.simple.Fetch`)
     // ------------------------------------------------------------------
 
-    /// JSON metadata of the evaluated dataset (arrays with dtype/range, bounds, blocks, image geometry).
-    fn fetch_meta_json(&mut self, id: u64, block: Option<usize>) -> PyResult<String> {
-        let ds = resolve_dataset(&mut self.inner, id, block)?;
-        let b = ds.bounds();
-        let mut meta = serde_json::json!({
-            "type": ds.type_name(),
-            "num_points": ds.num_points(),
-            "num_cells": ds.num_cells(),
-            "bounds": [b.min.x, b.max.x, b.min.y, b.max.y, b.min.z, b.max.z],
-        });
-        match ds.as_ref() {
-            DataSet::ImageData(img) => {
-                meta["dimensions"] = serde_json::json!(img.dimensions);
-                meta["origin"] = serde_json::json!(img.origin);
-                meta["spacing"] = serde_json::json!(img.spacing);
-            }
-            DataSet::StructuredGrid(sg) => {
-                meta["dimensions"] = serde_json::json!(sg.dimensions);
-            }
-            DataSet::MultiBlock(mb) => {
-                meta["blocks"] = serde_json::json!(mb.blocks.iter().map(|(n, _)| n).collect::<Vec<_>>());
-            }
-            _ => {}
-        }
-        if let Some(fd) = ds.point_data() {
-            meta["point_data"] = field_json(fd);
-        }
-        if let Some(fd) = ds.cell_data() {
-            meta["cell_data"] = field_json(fd);
-        }
-        serde_json::to_string(&meta).map_err(to_py_err)
+    /// Captures an evaluated dataset for consistent reads after time or pipeline changes.
+    fn fetch_snapshot(&mut self, id: u64, py: Python<'_>) -> PyResult<PyDatasetSnapshot> {
+        py.detach(|| PyDatasetSnapshot::from_session(&mut self.inner, id, None))
     }
 
-    /// Returns `(dtype, num_components, raw_bytes)` for one attribute array.
+    /// JSON metadata of an evaluated dataset.
+    fn fetch_meta_json(&mut self, id: u64, block: Option<usize>) -> PyResult<String> {
+        PyDatasetSnapshot::from_session(&mut self.inner, id, block)?.meta_json(true)
+    }
+
     fn get_array_bytes<'py>(
         &mut self,
         id: u64,
@@ -819,112 +839,37 @@ impl PySession {
         block: Option<usize>,
         py: Python<'py>,
     ) -> PyResult<(String, usize, Bound<'py, PyBytes>)> {
-        let ds = resolve_dataset(&mut self.inner, id, block)?;
-        let fd = match parse_association(assoc) {
-            AttributeAssociation::Cell => ds.cell_data(),
-            _ => ds.point_data(),
-        };
-        let arr = fd
-            .and_then(|fd| fd.get(name))
-            .ok_or_else(|| PyRuntimeError::new_err(format!("no {assoc} array '{name}'")))
-            .map_err(to_py_err)?;
-        let dtype = array_dtype(&arr.data).to_string();
-        let ncomp = arr.num_components;
-        let bytes = PyBytes::new(py, &array_bytes(&arr.data));
-        Ok((dtype, ncomp, bytes))
+        let snapshot = PyDatasetSnapshot::from_session(&mut self.inner, id, block)?;
+        let array = snapshot.array(assoc, name)?;
+        Ok((
+            array_dtype(&array.data).to_string(),
+            array.num_components,
+            PyBytes::new(py, array_bytes(&array.data)),
+        ))
     }
 
-    /// Returns `(num_points, raw_f32_xyz_bytes)` for the point coordinates.
     fn get_points_bytes<'py>(
         &mut self,
         id: u64,
         block: Option<usize>,
         py: Python<'py>,
     ) -> PyResult<(usize, Bound<'py, PyBytes>)> {
-        let ds = resolve_dataset(&mut self.inner, id, block)?;
-        let points: Vec<[f32; 3]> = match ds.as_ref() {
-            DataSet::PolyData(d) => d.points.clone(),
-            DataSet::UnstructuredGrid(d) => d.points.clone(),
-            DataSet::StructuredGrid(d) => d.points.clone(),
-            // Implicit-geometry grids: synthesize the point cloud like vtkRectilinearGrid does.
-            DataSet::ImageData(img) => {
-                let [nx, ny, nz] = img.dimensions;
-                let mut pts = Vec::with_capacity(nx * ny * nz);
-                for k in 0..nz {
-                    for j in 0..ny {
-                        for i in 0..nx {
-                            pts.push([
-                                (img.origin[0] + i as f64 * img.spacing[0]) as f32,
-                                (img.origin[1] + j as f64 * img.spacing[1]) as f32,
-                                (img.origin[2] + k as f64 * img.spacing[2]) as f32,
-                            ]);
-                        }
-                    }
-                }
-                pts
-            }
-            DataSet::RectilinearGrid(rg) => {
-                let mut pts = Vec::with_capacity(rg.x_coords.len() * rg.y_coords.len() * rg.z_coords.len());
-                for &z in &rg.z_coords {
-                    for &y in &rg.y_coords {
-                        for &x in &rg.x_coords {
-                            pts.push([x, y, z]);
-                        }
-                    }
-                }
-                pts
-            }
-            DataSet::MultiBlock(_) => Vec::new(),
-        };
-        let n = points.len();
-        Ok((n, PyBytes::new(py, bytemuck::cast_slice(&points))))
+        let snapshot = PyDatasetSnapshot::from_session(&mut self.inner, id, block)?;
+        Ok(snapshot
+            .with_points(|points| (points.len(), PyBytes::new(py, bytemuck::cast_slice(points)))))
     }
 
-    /// Returns `(offsets_u32, connectivity_u32, types_u8)` in VTK cell-array layout.
     fn get_cells_bytes<'py>(
         &mut self,
         id: u64,
         block: Option<usize>,
         py: Python<'py>,
-    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-        let ds = resolve_dataset(&mut self.inner, id, block)?;
-        let (offsets, conn, types): (Vec<u32>, Vec<u32>, Vec<u8>) = match ds.as_ref() {
-            DataSet::UnstructuredGrid(d) => (
-                d.offsets.clone(),
-                d.connectivity.clone(),
-                d.cell_types.iter().map(|t| *t as u8).collect(),
-            ),
-            DataSet::PolyData(d) => {
-                let mut offsets = Vec::new();
-                let mut conn = Vec::new();
-                let mut types = Vec::new();
-                let mut push = |cell: &[u32], ty: u8| {
-                    offsets.push(conn.len() as u32);
-                    conn.extend_from_slice(cell);
-                    types.push(ty);
-                };
-                for v in &d.verts {
-                    push(&[*v], 2); // VTK_POLY_VERTEX
-                }
-                for l in &d.lines {
-                    push(l, 4); // VTK_POLY_LINE
-                }
-                for p in &d.polys {
-                    push(p, 7); // VTK_POLYGON
-                }
-                for s in &d.strips {
-                    push(s, 6); // VTK_TRIANGLE_STRIP
-                }
-                (offsets, conn, types)
-            }
-            // Structured/implicit grids: cells are implicit (see fetch_meta_json dimensions).
-            _ => (Vec::new(), Vec::new(), Vec::new()),
-        };
-        Ok((
-            PyBytes::new(py, bytemuck::cast_slice(&offsets)),
-            PyBytes::new(py, bytemuck::cast_slice(&conn)),
-            PyBytes::new(py, bytemuck::cast_slice(&types)),
-        ))
+    ) -> PyResult<(
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+    )> {
+        PyDatasetSnapshot::from_session(&mut self.inner, id, block)?.get_cells_bytes(py)
     }
 
     // ------------------------------------------------------------------
@@ -1026,8 +971,140 @@ impl PySession {
     }
 }
 
+#[pymethods]
+impl PyDatasetSnapshot {
+    fn block(&self, index: usize) -> PyResult<Self> {
+        if let DataSet::MultiBlock(blocks) = self.dataset()
+            && index < blocks.blocks.len()
+        {
+            let mut path = self.path.clone();
+            path.push(index);
+            return Ok(Self {
+                root: Arc::clone(&self.root),
+                path,
+            });
+        }
+        Err(PyRuntimeError::new_err(format!(
+            "block index {index} out of range"
+        )))
+    }
+
+    /// JSON metadata of the evaluated dataset (arrays with dtype/range, bounds, blocks, image geometry).
+    fn meta_json(&self, include_ranges: bool) -> PyResult<String> {
+        let ds = self.dataset();
+        let b = ds.bounds();
+        let mut meta = serde_json::json!({
+            "type": ds.type_name(),
+            "num_points": ds.num_points(),
+            "num_cells": ds.num_cells(),
+            "bounds": [b.min.x, b.max.x, b.min.y, b.max.y, b.min.z, b.max.z],
+        });
+        match ds {
+            DataSet::ImageData(img) => {
+                meta["dimensions"] = serde_json::json!(img.dimensions);
+                meta["origin"] = serde_json::json!(img.origin);
+                meta["spacing"] = serde_json::json!(img.spacing);
+            }
+            DataSet::RectilinearGrid(grid) => {
+                meta["dimensions"] = serde_json::json!(grid.dimensions());
+            }
+            DataSet::StructuredGrid(sg) => {
+                meta["dimensions"] = serde_json::json!(sg.dimensions);
+            }
+            DataSet::MultiBlock(mb) => {
+                meta["blocks"] =
+                    serde_json::json!(mb.blocks.iter().map(|(n, _)| n).collect::<Vec<_>>());
+            }
+            _ => {}
+        }
+        if let Some(fd) = ds.point_data() {
+            meta["point_data"] = field_json(fd, include_ranges);
+        }
+        if let Some(fd) = ds.cell_data() {
+            meta["cell_data"] = field_json(fd, include_ranges);
+        }
+        serde_json::to_string(&meta).map_err(to_py_err)
+    }
+
+    fn get_array_bytes<'py>(
+        &self,
+        assoc: &str,
+        name: &str,
+        py: Python<'py>,
+    ) -> PyResult<(String, usize, Bound<'py, PyByteArray>)> {
+        let array = self.array(assoc, name)?;
+        Ok((
+            array_dtype(&array.data).to_string(),
+            array.num_components,
+            PyByteArray::new(py, array_bytes(&array.data)),
+        ))
+    }
+
+    fn get_points_bytes<'py>(&self, py: Python<'py>) -> (usize, Bound<'py, PyByteArray>) {
+        self.with_points(|points| {
+            (
+                points.len(),
+                PyByteArray::new(py, bytemuck::cast_slice(points)),
+            )
+        })
+    }
+
+    /// Returns the VTK cell offsets, connectivity and types.
+    fn get_cells_bytes<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+        Bound<'py, PyBytes>,
+    )> {
+        if let DataSet::UnstructuredGrid(data) = self.dataset() {
+            let types: Vec<u8> = data.cell_types.iter().map(|kind| kind.vtk_id()).collect();
+            return Ok((
+                PyBytes::new(py, bytemuck::cast_slice(&data.offsets)),
+                PyBytes::new(py, bytemuck::cast_slice(&data.connectivity)),
+                PyBytes::new(py, &types),
+            ));
+        }
+        let (offsets, conn, types): (Vec<u32>, Vec<u32>, Vec<u8>) = match self.dataset() {
+            DataSet::PolyData(d) => {
+                let mut offsets = Vec::new();
+                let mut conn = Vec::new();
+                let mut types = Vec::new();
+                let mut push = |cell: &[u32], ty: u8| {
+                    offsets.push(conn.len() as u32);
+                    conn.extend_from_slice(cell);
+                    types.push(ty);
+                };
+                for v in &d.verts {
+                    push(&[*v], 2); // VTK_POLY_VERTEX
+                }
+                for l in &d.lines {
+                    push(l, 4); // VTK_POLY_LINE
+                }
+                for p in &d.polys {
+                    push(p, 7); // VTK_POLYGON
+                }
+                for s in &d.strips {
+                    push(s, 6); // VTK_TRIANGLE_STRIP
+                }
+                offsets.push(conn.len() as u32);
+                (offsets, conn, types)
+            }
+            // Structured/implicit grids: cells are implicit (see fetch_meta_json dimensions).
+            _ => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        Ok((
+            PyBytes::new(py, bytemuck::cast_slice(&offsets)),
+            PyBytes::new(py, bytemuck::cast_slice(&conn)),
+            PyBytes::new(py, bytemuck::cast_slice(&types)),
+        ))
+    }
+}
+
 #[pymodule]
 fn _paraviz(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySession>()?;
+    m.add_class::<PyDatasetSnapshot>()?;
     Ok(())
 }
