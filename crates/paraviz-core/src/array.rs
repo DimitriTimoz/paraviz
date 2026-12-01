@@ -382,6 +382,26 @@ impl DataArray {
         if n == 0 {
             return (0.0, 1.0);
         }
+        if let (1, ArrayData::F32(values)) = (self.num_components, &self.data) {
+            let (lo, hi) = values
+                .par_chunks(16_384)
+                .map(|chunk| {
+                    let mut lo = f32::INFINITY;
+                    let mut hi = f32::NEG_INFINITY;
+                    for &value in chunk {
+                        if value.is_finite() {
+                            lo = lo.min(value);
+                            hi = hi.max(value);
+                        }
+                    }
+                    (lo, hi)
+                })
+                .reduce(
+                    || (f32::INFINITY, f32::NEG_INFINITY),
+                    |(lo_a, hi_a), (lo_b, hi_b)| (lo_a.min(lo_b), hi_a.max(hi_b)),
+                );
+            return (lo as f64, hi as f64);
+        }
         (0..n)
             .into_par_iter()
             .map(|i| {
@@ -461,6 +481,21 @@ impl DataArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_scalar_range_ignores_nonfinite_values_across_chunks() {
+        let nonfinite = vec![f32::NAN; 40_000];
+        let mut array = DataArray::new("scalar", 1, ArrayData::F32(nonfinite));
+        assert_eq!(array.range(None), (f64::INFINITY, f64::NEG_INFINITY));
+        if let ArrayData::F32(values) = &mut array.data {
+            values[3] = 4.25;
+            values[20_000] = -12.5;
+            values[20_001] = f32::INFINITY;
+            values[30_000] = f32::NEG_INFINITY;
+        }
+        assert_eq!(array.range(None), (-12.5, 4.25));
+        assert_eq!(array.range(Some(0)), (-12.5, 4.25));
+    }
 
     #[test]
     fn array_range_and_magnitude() {
