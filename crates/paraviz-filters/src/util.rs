@@ -1294,57 +1294,34 @@ fn trilinear_weights(idx: [usize; 8], tx: f64, ty: f64, tz: f64) -> SampleWeight
     ])
 }
 
+pub(crate) fn sample_image_axis(
+    length: usize,
+    origin: f64,
+    spacing: f64,
+    position: f32,
+) -> Option<(usize, usize, f64)> {
+    let displacement = position as f64 - origin;
+    if length <= 1 {
+        return (length == 1 && displacement.abs() <= 1e-5).then_some((0, 0, 0.0));
+    }
+    let fraction = displacement / spacing;
+    let last = (length - 1) as f64;
+    let eps = 1e-6;
+    if fraction < -eps || fraction > last + eps {
+        return None;
+    }
+    let fraction = fraction.clamp(0.0, last);
+    let lo = (fraction as usize).min(length - 2);
+    Some((lo, lo + 1, fraction - lo as f64))
+}
+
 fn sample_image_weights(img: &ImageData, pos: Vec3) -> Option<SampleWeights> {
     let [nx, ny, nz] = img.dimensions;
-    if nx == 0 || ny == 0 || nz == 0 {
-        return None;
-    }
-    let fx = if nx > 1 {
-        (pos.x as f64 - img.origin[0]) / img.spacing[0]
-    } else if (pos.x as f64 - img.origin[0]).abs() <= 1e-5 {
-        0.0
-    } else {
-        return None;
-    };
-    let fy = if ny > 1 {
-        (pos.y as f64 - img.origin[1]) / img.spacing[1]
-    } else if (pos.y as f64 - img.origin[1]).abs() <= 1e-5 {
-        0.0
-    } else {
-        return None;
-    };
-    let fz = if nz > 1 {
-        (pos.z as f64 - img.origin[2]) / img.spacing[2]
-    } else if (pos.z as f64 - img.origin[2]).abs() <= 1e-5 {
-        0.0
-    } else {
-        return None;
-    };
-
-    let eps = 1e-6;
-    if fx < -eps
-        || fy < -eps
-        || fz < -eps
-        || fx > (nx - 1) as f64 + eps
-        || fy > (ny - 1) as f64 + eps
-        || fz > (nz - 1) as f64 + eps
-    {
-        return None;
-    }
-    let fx = fx.clamp(0.0, (nx - 1) as f64);
-    let fy = fy.clamp(0.0, (ny - 1) as f64);
-    let fz = fz.clamp(0.0, (nz - 1) as f64);
-
-    let i0 = (fx.floor() as usize).min(nx.saturating_sub(2));
-    let j0 = (fy.floor() as usize).min(ny.saturating_sub(2));
-    let k0 = (fz.floor() as usize).min(nz.saturating_sub(2));
-    let i1 = (i0 + 1).min(nx - 1);
-    let j1 = (j0 + 1).min(ny - 1);
-    let k1 = (k0 + 1).min(nz - 1);
-
-    let tx = if nx > 1 { fx - i0 as f64 } else { 0.0 };
-    let ty = if ny > 1 { fy - j0 as f64 } else { 0.0 };
-    let tz = if nz > 1 { fz - k0 as f64 } else { 0.0 };
+    let [ox, oy, oz] = img.origin;
+    let [sx, sy, sz] = img.spacing;
+    let (i0, i1, tx) = sample_image_axis(nx, ox, sx, pos.x)?;
+    let (j0, j1, ty) = sample_image_axis(ny, oy, sy, pos.y)?;
+    let (k0, k1, tz) = sample_image_axis(nz, oz, sz, pos.z)?;
 
     let idx = [
         img.point_index(i0, j0, k0),
