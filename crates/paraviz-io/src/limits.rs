@@ -69,14 +69,35 @@ pub fn resolve_safe_path(base_dir: &Path, rel_path: impl AsRef<str>) -> Result<P
 
 /// Reads from `reader` up to `max_bytes`, failing with `InvalidData` if more bytes are produced.
 pub fn read_to_end_limited<R: Read>(reader: R, max_bytes: usize) -> io::Result<Vec<u8>> {
+    read_with_capacity(reader, max_bytes, Vec::new())
+}
+
+/// Uses the regular file's size to avoid growing a large input buffer incrementally.
+pub(crate) fn read_file_limited(file: std::fs::File, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let metadata = file.metadata()?;
+    let mut buffer = Vec::new();
+    if metadata.is_file() {
+        let size = usize::try_from(metadata.len())
+            .ok()
+            .filter(|&size| size <= max_bytes)
+            .ok_or_else(|| read_limit_error(max_bytes))?;
+        buffer.try_reserve_exact(size).map_err(io::Error::other)?;
+    }
+    read_with_capacity(file, max_bytes, buffer)
+}
+
+fn read_limit_error(max_bytes: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Payload exceeds maximum allowed size of {max_bytes} bytes"),
+    )
+}
+
+fn read_with_capacity<R: Read>(reader: R, max_bytes: usize, mut buf: Vec<u8>) -> io::Result<Vec<u8>> {
     let limit = (max_bytes as u64).saturating_add(1);
-    let mut buf = Vec::new();
     reader.take(limit).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Decompressed payload exceeds maximum allowed size of {max_bytes} bytes"),
-        ));
+        return Err(read_limit_error(max_bytes));
     }
     Ok(buf)
 }

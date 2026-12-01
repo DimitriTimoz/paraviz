@@ -1205,14 +1205,14 @@ fn extract_appended_data(bytes: &[u8]) -> ExtractedAppended<'_> {
     let open_pos = find_subslice(bytes, b"<AppendedData");
     let Some(open_pos) = open_pos else {
         return ExtractedAppended {
-            xml_bytes: bytes.to_vec(),
+            xml_bytes: Cow::Borrowed(bytes),
             encoding: AppendedEncoding::Raw,
             data: &[],
         };
     };
     let Some(gt_rel) = bytes[open_pos..].iter().position(|&b| b == b'>') else {
         return ExtractedAppended {
-            xml_bytes: bytes.to_vec(),
+            xml_bytes: Cow::Borrowed(bytes),
             encoding: AppendedEncoding::Raw,
             data: &[],
         };
@@ -1227,7 +1227,7 @@ fn extract_appended_data(bytes: &[u8]) -> ExtractedAppended<'_> {
 
     let Some(close_pos) = rfind_subslice(bytes, b"</AppendedData>") else {
         return ExtractedAppended {
-            xml_bytes: bytes.to_vec(),
+            xml_bytes: Cow::Borrowed(bytes),
             encoding,
             data: &[],
         };
@@ -1250,7 +1250,7 @@ fn extract_appended_data(bytes: &[u8]) -> ExtractedAppended<'_> {
     clean_xml.extend_from_slice(&bytes[close_pos..]);
 
     ExtractedAppended {
-        xml_bytes: clean_xml,
+        xml_bytes: Cow::Owned(clean_xml),
         encoding,
         data: appended_slice,
     }
@@ -1504,6 +1504,7 @@ fn decode_appended_base64_block(
                 combined.extend_from_slice(&pay[..comp_total.min(pay.len())]);
             }
             decode_vtk_binary_block(&combined, byte_order, header_type, compressor)
+                .map(Cow::into_owned)
         } else {
             let total_b64_len = (total_hdr_bytes + comp_total).div_ceil(3) * 4;
             if total_b64_len > b64_only.len() {
@@ -1513,6 +1514,7 @@ fn decode_appended_base64_block(
             }
             let combined = BASE64.decode(&b64_only[..total_b64_len])?;
             decode_vtk_binary_block(&combined, byte_order, header_type, compressor)
+                .map(Cow::into_owned)
         }
     }
 }
@@ -1522,9 +1524,9 @@ fn decode_vtk_binary_block(
     byte_order: ByteOrder,
     header_type: HeaderType,
     compressor: XmlCompressor,
-) -> Result<Vec<u8>> {
+) -> Result<Cow<'_, [u8]>> {
     if bytes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Cow::Borrowed(&[]));
     }
     let word_sz: usize = match header_type {
         HeaderType::UInt32 => 4,
@@ -1544,7 +1546,7 @@ fn decode_vtk_binary_block(
                 bytes.len()
             )));
         }
-        Ok(bytes[word_sz..end].to_vec())
+        Ok(Cow::Borrowed(&bytes[word_sz..end]))
     } else {
         if bytes.len() < 3 * word_sz {
             return Err(IoError::InvalidData(
@@ -1620,7 +1622,7 @@ fn decode_vtk_binary_block(
             }
             cursor = block_end;
         }
-        Ok(out)
+        Ok(Cow::Owned(out))
     }
 }
 

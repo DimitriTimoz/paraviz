@@ -14,6 +14,7 @@ use paraviz_core::{
 };
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -103,7 +104,7 @@ enum AppendedEncoding {
 }
 
 struct ExtractedAppended<'a> {
-    xml_bytes: Vec<u8>,
+    xml_bytes: Cow<'a, [u8]>,
     encoding: AppendedEncoding,
     data: &'a [u8],
 }
@@ -131,7 +132,7 @@ enum XmlSection {
 pub fn read_vtk_xml(path: impl AsRef<Path>) -> Result<DataSet> {
     let path = path.as_ref();
     let bytes =
-        crate::limits::read_to_end_limited(fs::File::open(path)?, crate::limits::MAX_ALLOC_BYTES)?;
+        crate::limits::read_file_limited(fs::File::open(path)?, crate::limits::MAX_ALLOC_BYTES)?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     read_vtk_xml_bytes(&bytes, base_dir)
 }
