@@ -36,6 +36,7 @@ Welcome to the **ParaViz** documentation — a fast scientific visualization stu
 
 ### Developer & Architecture Docs
 - [**Architecture & Rendering Pipeline**](architecture.md) — Workspace crate structure, demand-driven `PipelineGraph`, WebGPU render passes, single-pass `SurfaceWithEdges`, `R32Float` IGN volume raymarching, EDL, and GPU Compute Marching Cubes.
+- [**ParaView and ParaViz benchmarks**](benchmarks.md) — Reproducible timing, scientific signatures, and native memory measurements.
 - [**Rust API Guide (& Python Bindings)**](rust-api.md) — Using `ParaViz`, `DisplayHandle`, `PipelineGraph` & `DataSet`, `open_preloaded` / `seed_evaluated`, JSON state persistence, Rust Trace, and `paraviz-py`.
 - [**ParaView Python API compatibility (`paraview.simple` shim)**](paraview-python-compat.md) — the bundled `paraview` package in the `paraviz` wheel: reader/source/filter proxy classes, `Show`/`ColorBy`/`Render`/`SaveScreenshot`, LUTs, animation scene, and the list of supported/ignored properties.
 

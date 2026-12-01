@@ -43,6 +43,14 @@ cargo run --release --example benchmark_pipeline -- --scaling
 
 The first command reports Wavelet generation, CPU and GPU contour extraction, and warm 720p offscreen rendering with RGBA readback. The second reports medians for grid resampling, normals on disjoint triangles, and cached branch convergence. Record the machine and GPU backend when comparing runs. For Studio release checks, also record the p95 frame time in one and four panes, peak RSS, and import/export throughput on representative datasets.
 
+### Structured-grid processing
+
+CPU contours classify cells in parallel by grid slab. Marching cubes emits edge identifiers, and assembly interpolates each welded edge once. Two adjacent grid planes are enough to track shared vertices. Triangle order and edge interpolation direction are deterministic across Rayon worker counts.
+
+For a regular image with a single Float32 point field, image resampling precomputes the source indices and interpolation fractions along each destination axis. The row kernel uses the same trilinear weights and validity mask as the general sampler. Uncompressed VTK XML arrays borrow their payload during parsing and decode directly into the typed dataset buffer.
+
+See [ParaView comparison benchmarks](benchmarks.md) for the shared Python API workloads and the native memory probe.
+
 ---
 
 ## WebGPU Rendering Engine (`paraviz-render`)

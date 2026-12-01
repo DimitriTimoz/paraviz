@@ -1,0 +1,86 @@
+# ParaView and ParaViz benchmarks
+
+The same `paraview.simple` script runs against an installed ParaView or a release build of ParaViz. The generated inputs are identical uncompressed VTK ImageData files with one Float32 point field. The sphere field has a small active surface. The oscillating field produces a much denser surface on the same grid.
+
+## Recorded run
+
+Apple M1 with 16 GiB RAM, macOS 26.2, ParaView 6.0.1 with VTK 9.5.2 and TBB, and ParaViz 0.2.16 built in release mode. The baseline uses commit `96af3ae`. Both runtimes were configured for eight worker threads. Each median pools 18 trials across two independently started processes, with the run order reversed for the second batch.
+
+| Workload | Grid | ParaView (ms) | ParaViz baseline (ms) | ParaViz optimized (ms) | Baseline / optimized |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Read VTI | 97³ | 0.76 | 1.60 | 0.46 | 3.49× |
+| Sphere contour | 97³ | 6.70 | 6.07 | 2.28 | 2.66× |
+| Axis-aligned slice | 97³ | 0.51 | 0.37 | 0.30 | 1.24× |
+| Resample at input size | 97³ | 11.05 | 8.27 | 0.82 | 10.09× |
+| Upsample | 97³ → 121³ | 21.46 | 17.61 | 1.71 | 10.32× |
+| Dense contour | 97³ | 17.28 | 44.81 | 14.84 | 3.02× |
+| Read VTI | 193³ | 6.69 | 16.63 | 5.90 | 2.82× |
+| Sphere contour | 193³ | 49.07 | 31.10 | 10.91 | 2.85× |
+| Axis-aligned slice | 193³ | 1.37 | 1.28 | 1.19 | 1.07× |
+| Resample at input size | 193³ | 89.68 | 63.53 | 6.17 | 10.30× |
+| Upsample | 193³ → 241³ | 180.79 | 138.24 | 13.20 | 10.47× |
+| Dense contour | 193³ | 93.24 | 237.47 | 60.65 | 3.92× |
+| Export PNG 720p | 193³ | 58.35 | 33.43 | 33.48 | 1.00× |
+
+Every non-render case produced identical ParaViz signatures before and after the changes, including scalar values, vertex coordinates, mesh connectivity, normals when available, and resample validity counts. For both sizes, the dense contours matched ParaView on vertex and triangle counts, bounds, and scalar summaries. At 193³ they each produced 765,235 vertices and 1,514,596 triangles.
+
+### Larger grid and single-worker runs
+
+Each row here uses seven recorded trials after two warm-ups. The 257³ run sets identical explicit bounds. The single-worker run uses the default input bounds.
+
+| Workload | Workers | ParaView (ms) | ParaViz optimized (ms) |
+| --- | ---: | ---: | ---: |
+| Dense contour 257³ | 8 | 191.11 | 114.16 |
+| Upsample 257³ → 321³ | 8 | 434.13 | 29.66 |
+| Dense contour 193³ | 1 | 93.91 | 81.57 |
+| Upsample 193³ → 241³ | 1 | 802.85 | 54.08 |
+
+The larger dense contour produced 1,356,512 vertices and 2,691,384 triangles in each engine. Both upsampled outputs contained 33,076,161 valid points at 321³. Their scalar means differed by approximately 3.7 × 10⁻¹¹.
+
+### Native time and memory
+
+ParaViz alone, eight workers, 193³ input. Peak RSS uses decimal megabytes and measures a fresh process for each operation and revision.
+
+| Workload | Baseline (ms) | Optimized (ms) | Baseline peak (MB) | Optimized peak (MB) |
+| --- | ---: | ---: | ---: | ---: |
+| Read VTI | 6.07 | 5.46 | 556 | 93 |
+| Sphere contour | 32.35 | 11.38 | 629 | 90 |
+| Dense contour | 258.28 | 60.70 | 3,216 | 397 |
+| Resample at input size | 75.00 | 6.16 | 103 | 72 |
+| Upsample to 241³ | 145.19 | 12.00 | 166 | 135 |
+
+Profiling located the main costs in duplicated edge records, serial edge hashing, repeated point sampling work, and scalar range conversion when the session initializes the color map. The remaining dense contour cost includes assembling the public polygon representation, which allocates storage for each triangle.
+
+## Reproduce the comparison
+
+Use an environment with NumPy and an installed ParaViz wheel. Point `PVPYTHON` to the ParaView executable and use separate interpreters to keep the packages with the shared `paraview` name isolated. For an older ParaViz revision, build its wheel and run this same script against it.
+
+```bash
+BENCH_DIR="$(mktemp -d)"
+python examples/benchmark_compare.py fixtures "$BENCH_DIR"
+VTK_SMP_MAX_THREADS=8 "$PVPYTHON" --force-offscreen-rendering \
+  examples/benchmark_compare.py paraview "$BENCH_DIR" \
+  --output "$BENCH_DIR/paraview.json"
+RAYON_NUM_THREADS=8 python examples/benchmark_compare.py paraviz "$BENCH_DIR" \
+  --revision "$(git rev-parse --short HEAD)" --output "$BENCH_DIR/paraviz.json"
+```
+
+By default the comparison uses 97³ and 193³ input points, three warm-ups, and nine recorded trials per case. Each trial creates a new reader or filter. Filter parent nodes are already evaluated. Timings cover `UpdatePipeline()`, and the final trial records a scientific signature outside the timed interval. The VTI read trials use a warm filesystem cache. For the image export, the timed call renders an already prepared dense contour and writes a 1280×720 PNG. The two products use different renderers and PNG encoders, so this measurement includes those differences.
+
+Use `--sizes` to vary the load, `--skip-render` on hosts without offscreen rendering, and `--bounds explicit` to give both resamplers the same cube. With the default input bounds, ParaView slightly insets the sampling domain. The sphere isovalue coincides with some sampled grid vertices and the two engines can produce different counts there. Compare hashes between builds of the same engine, since mesh order can differ between engines.
+
+## Isolate the native Rust pipeline
+
+Build the executable before measuring process memory. Run each operation in a fresh process. On macOS, `/usr/bin/time -lp` reports peak resident bytes. Use `/usr/bin/time -v` on Linux and read its KiB units.
+
+```bash
+cargo build --release --example benchmark_compare_native
+RAYON_NUM_THREADS=8 /usr/bin/time -lp target/release/examples/benchmark_compare_native \
+  contour "$BENCH_DIR/waves-193.vti" 0.52
+RAYON_NUM_THREADS=8 /usr/bin/time -lp target/release/examples/benchmark_compare_native \
+  resample "$BENCH_DIR/sphere-193.vti" 241
+RAYON_NUM_THREADS=8 /usr/bin/time -lp target/release/examples/benchmark_compare_native \
+  read "$BENCH_DIR/sphere-193.vti"
+```
+
+Each native process runs one warm-up and 15 trials. For filters, disk load happens before timing. Maximum RSS measures the process across the whole run, including input and allocator retention.
