@@ -8,7 +8,10 @@ maturin's generated sdist keeps the whole repo under ``crates/paraviz-py/``,
 so the shim lookup checks both layouts.
 """
 
+import base64
+import csv
 import glob
+import hashlib
 import io
 import os
 import tarfile
@@ -49,14 +52,30 @@ def _patch_wheel(wheel_path):
     if not shims:
         raise RuntimeError("no shim packages found under python/")
     tmp = wheel_path + ".tmp"
-    with zipfile.ZipFile(wheel_path) as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
-        existing = set()
-        for item in zin.infolist():
-            zout.writestr(item, zin.read(item.filename))
-            existing.add(item.filename)
-        for arc, src in shims.items():
-            if arc not in existing:
-                zout.write(src, arc)
+    with zipfile.ZipFile(wheel_path) as zin:
+        existing = set(zin.namelist())
+        missing = {arc: src for arc, src in shims.items() if arc not in existing}
+        if not missing:
+            return
+        record_path, = (name for name in existing if name.endswith(".dist-info/RECORD"))
+        record = io.StringIO(newline="")
+        records = csv.writer(record, lineterminator="\n")
+        for row in csv.reader(io.StringIO(zin.read(record_path).decode("utf-8"))):
+            if row[0] != record_path:
+                records.writerow(row)
+
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                if item.filename != record_path:
+                    zout.writestr(item, zin.read(item.filename))
+            for arc, src in sorted(missing.items()):
+                with open(src, "rb") as file:
+                    payload = file.read()
+                digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode("ascii").rstrip("=")
+                zout.writestr(arc, payload)
+                records.writerow((arc, f"sha256={digest}", len(payload)))
+            records.writerow((record_path, "", ""))
+            zout.writestr(record_path, record.getvalue().encode("utf-8"))
     os.replace(tmp, wheel_path)
 
 

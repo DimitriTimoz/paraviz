@@ -109,6 +109,8 @@ directly, and `UpdatePipeline()` / `Render()` evaluate and render through WebGPU
 - The wheel installs top-level `paraview`, `vtk` and `vtkmodules` packages: use a dedicated
   virtualenv if real ParaView/VTK is also installed, or uninstall one of them.
 
+The release workflow verifies the wheel installed from the source distribution and checks that its inventory includes the compatibility modules.
+
 ## Differential testing against real ParaView
 
 Equivalence with real ParaView is verified by **differential tests**, not just unit tests:
