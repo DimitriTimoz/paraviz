@@ -314,21 +314,21 @@ Comparing local MPI (`mpiexec -n 8 pvbatch --symmetric` with `VTK_SMP_MAX_THREAD
 
 | Operation | ParaView MPI 8×1 (ms) | ParaView MPI 4×2 (ms) | ParaViz (ms) | Ratio (best MPI / ParaViz) |
 | --- | ---: | ---: | ---: | ---: |
-| `source/wavelet-128` | 10.15 | 12.69 | **0.65** | **15.6×** |
-| `source/sphere-256x256` | 3.13 | 3.18 | **1.03** | **3.04×** |
-| `filter/slice-poly-waves-193` | 14.31 | 9.11 | **3.27** | **2.79×** |
-| `filter/threshold-image-64` | 16.84 | 13.09 | **8.74** | **1.50×** |
-| `filter/calculator-193` | 177.38 | 120.29 | **25.35** | **4.75×** |
-| `filter/smooth-waves-97-10iter` | 77.80 | 121.53 | **29.31** | **2.65×** |
-| `filter/gradient-97` | 42.77 | 73.80 | **6.20** | **6.90×** |
-| `render/warm-png-720p` | 119.39 | 144.28 | **20.00** | **5.97×** |
-| `filter/warp-scalar-waves-97` | 3.52 | 4.94 | **3.49** | **1.01×** |
-| `filter/slice-oblique-193` | 16.51 | 5.07 | 29.93 | 0.17× |
-| `filter/clip-plane-image-64` | 11.64 | 10.98 | 18.46 | 0.59× |
-| `filter/clip-plane-poly-waves-97` | 9.24 | 8.23 | 16.26 | 0.51× |
-| `filter/extract-surface-ug-64` | 26.17 | 12.86 | 44.96 | 0.29× |
-| `filter/decimate-waves-97` | 260.42 | 465.90 | 351.56 | 0.74× |
-| `render/cold-first-frame-720p` | 325.86 | 231.27 | 343.52 | 0.67× |
+| `source/wavelet-128` | 10.15 | 12.69 | **0.50** | **20.3×** |
+| `source/sphere-256x256` | 3.13 | 3.18 | **0.74** | **4.23×** |
+| `filter/slice-oblique-193` | 16.51 | 5.07 | **4.67** | **1.09×** |
+| `filter/slice-poly-waves-193` | 14.31 | 9.11 | **4.64** | **1.96×** |
+| `filter/threshold-image-64` | 16.84 | 13.09 | **8.63** | **1.52×** |
+| `filter/clip-plane-image-64` | 11.64 | 10.98 | **10.41** | **1.05×** |
+| `filter/clip-plane-poly-waves-97` | 9.24 | 8.23 | **5.74** | **1.43×** |
+| `filter/calculator-193` | 177.38 | 120.29 | **22.91** | **5.25×** |
+| `filter/smooth-waves-97-10iter` | 77.80 | 121.53 | **27.51** | **2.83×** |
+| `filter/gradient-97` | 42.77 | 73.80 | **7.95** | **5.38×** |
+| `filter/warp-scalar-waves-97` | 3.52 | 4.94 | **2.40** | **1.47×** |
+| `render/warm-png-720p` | 119.39 | 144.28 | **16.29** | **7.33×** |
+| `filter/decimate-waves-97` | 260.42 | 465.90 | 286.96 | 0.91× |
+| `filter/extract-surface-ug-64` | 26.17 | 12.86 | 35.17 | 0.37× |
+| `render/cold-first-frame-720p` | 325.86 | 231.27 | 357.44 | 0.65× |
 
 Aggregate end-to-end wall time and Peak RSS across all 8 MPI ranks (`resource.getrusage(RUSAGE_SELF).ru_maxrss` summed over ranks 0..7):
 
