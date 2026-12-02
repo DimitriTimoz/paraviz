@@ -193,13 +193,49 @@ load it. `PARAVIZ_CONTOUR_PROFILE` overrides the profile path. Desktop
 `FilterConfig::ContourAuto`, and the low-level Python session filter
 `ContourAuto` use the profile. ParaView is needed only for the comparison.
 
-Auto looks for a measured workload with similar grid dimensions and sampled
-isovalue-crossing density. The CPU choice respects the available Rayon
-worker budget. GPU needs a measured advantage beyond the 5% / 0.1 ms
-margin. The first request runs on CPU while the GPU pipeline is prepared
-for following requests. The regular CPU filter handles uncalibrated
+Auto samples up to 4,096 cells and looks for a measured workload whose
+dimensions are within a factor of 1.25 per axis and whose crossing density
+is within a factor of two. The CPU choice respects the available Rayon
+worker budget. GPU needs an advantage larger than both 5% and 0.1 ms,
+using the slower of its two batch medians. When GPU is preferred, the first
+request runs on CPU and prepares the GPU pipeline for later requests.
+The regular CPU filter handles uncalibrated
 workloads, incompatible inputs, unavailable GPUs and browser execution.
 Use explicit CPU Contour to keep CPU-specific mesh ordering and normals.
+
+### Other pipeline operations at matched thread budgets
+
+The same M1 also ran the existing Python compatibility benchmark with
+ParaViz 0.2.17 (`32cc6d7`) and ParaView 6.2.1 / VTK 9.7.2. It used the
+same VTI fixtures with 1, 2, 4 and 8 Rayon or TBB workers, no MPI, and 14
+trials per configuration split across two passes in opposite order.
+The resamplers used explicit identical bounds. Counts, bounds, scalar
+means, and valid-point counts agreed within the recorded checks. VTI
+reads also matched the scalar hashes. Tests ended at `UpdatePipeline()`.
+
+| Workload, 193³ input | ParaViz, 1 thread | ParaView, 1 thread | ParaViz, 8 threads | ParaView, 8 threads |
+| --- | ---: | ---: | ---: | ---: |
+| VTI read, warm file cache | 7.87 ms | 10.27 ms | 6.38 ms | 9.82 ms |
+| Axis-aligned slice | 0.52 ms | 7.11 ms | 0.54 ms | 3.20 ms |
+| Resample at input size | 39.75 ms | 810.81 ms | 8.14 ms | 389.29 ms |
+| Upsample to 241³ | 85.92 ms | 1,705.00 ms | 20.05 ms | 713.01 ms |
+
+These results apply to the regular-grid paths at the stated dimensions.
+Additional threads had little effect on the ParaViz slice. The
+[raw pipeline comparison](benchmark-data/pipeline-matched-threads-m1.json.gz)
+includes the 97³ inputs and intermediate budgets. To reproduce it, run the
+two commands below at each worker count, then reverse both the order of the
+engines and the order of the worker counts for the second batch. Run the
+ParaViz command in the environment where the recorded wheel is installed.
+
+```bash
+RAYON_NUM_THREADS="$THREADS" python examples/benchmark_compare.py paraviz /tmp/contour-inputs \
+  --bounds explicit --skip-render --warmup 2 --repeats 7 --output paraviz-batch.json
+VTK_SMP_BACKEND_IN_USE=TBB VTK_SMP_MAX_THREADS="$THREADS" \
+  "$PV_CONTENTS/bin/pvpython" --force-offscreen-rendering \
+  examples/benchmark_compare.py paraview /tmp/contour-inputs \
+  --bounds explicit --skip-render --warmup 2 --repeats 7 --output paraview-batch.json
+```
 
 ## Reproduce the comparison
 
