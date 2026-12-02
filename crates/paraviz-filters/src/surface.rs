@@ -1,6 +1,6 @@
 //! Surface extraction filter (`ExtractSurface`, equivalent to `vtkDataSetSurfaceFilter` / `vtkGeometryFilter`).
 
-use crate::util::{compact_polydata_points, fx_map_with_capacity, merge_polydata, FxHashMap, GridPoints};
+use crate::util::{merge_polydata, GridPoints};
 use paraviz_core::{
     CellType, DataSet, FieldData, Filter, ImageData, PipelineError, PolyData, RectilinearGrid,
     StructuredGrid, UnstructuredGrid,
@@ -337,7 +337,7 @@ fn extract_structured_surface(sg: &StructuredGrid) -> PolyData {
 
 /// Canonical sorted vertex key for polygonal faces (zero-allocation up to 4 vertices,
 /// exact sorted `Vec<u32>` comparison for >4-vertex polygons).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum FaceKey {
     Small([u32; 4], u8),
     Large(Vec<u32>),
@@ -396,14 +396,6 @@ impl FaceVerts {
     }
 }
 
-enum FaceEntry {
-    Single {
-        verts: FaceVerts,
-        cell_idx: usize,
-    },
-    Shared,
-}
-
 fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
     let n_cells = ug.num_cells();
     if n_cells == 0 {
@@ -436,20 +428,36 @@ fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
         .collect();
 
     let total_candidates: usize = face_tiles.iter().map(Vec::len).sum();
-    let mut face_map: FxHashMap<FaceKey, FaceEntry> = fx_map_with_capacity(total_candidates);
-    for (key, verts, cell_idx) in face_tiles.into_iter().flatten() {
-        match face_map.get_mut(&key) {
-            Some(entry) => {
-                *entry = FaceEntry::Shared;
+    let mut candidates: Vec<(FaceKey, FaceVerts, usize)> = Vec::with_capacity(total_candidates);
+    for tile in face_tiles {
+        candidates.extend(tile);
+    }
+    candidates.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let mut boundary_faces: Vec<(usize, FaceVerts)> = Vec::new();
+    {
+        let mut i = 0;
+        let n = candidates.len();
+        while i < n {
+            let mut j = i + 1;
+            while j < n && candidates[j].0 == candidates[i].0 {
+                j += 1;
             }
-            None => {
-                face_map.insert(key, FaceEntry::Single { verts, cell_idx });
+            if j - i == 1 {
+                let (_, verts, cell_idx) = std::mem::replace(
+                    &mut candidates[i],
+                    (FaceKey::Small([0; 4], 0), FaceVerts::Inline([0; 4], 0), 0),
+                );
+                boundary_faces.push((cell_idx, verts));
             }
+            i = j;
         }
     }
+    drop(candidates);
+    boundary_faces.par_sort_unstable_by_key(|(cidx, _)| *cidx);
 
     let mut polys = paraviz_core::CellList::new();
-    let mut poly_cell_indices = Vec::new();
+    let mut poly_cell_indices = Vec::with_capacity(boundary_faces.len());
     let mut lines = Vec::new();
     let mut verts = Vec::new();
 
@@ -489,14 +497,6 @@ fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
     }
 
     // Emit boundary faces from 3D cells (count == 1) in deterministic cell order.
-    let mut boundary_faces: Vec<(usize, FaceVerts)> = face_map
-        .into_values()
-        .filter_map(|entry| match entry {
-            FaceEntry::Single { verts, cell_idx } => Some((cell_idx, verts)),
-            FaceEntry::Shared => None,
-        })
-        .collect();
-    boundary_faces.sort_by_key(|(cidx, _)| *cidx);
     for (cidx, fverts) in boundary_faces {
         polys.push(fverts.as_slice());
         poly_cell_indices.push(cidx);
@@ -508,15 +508,51 @@ fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
         FieldData::new()
     };
 
-    compact_polydata_points(PolyData {
-        points: ug.points.clone(),
+    // Compact surviving points directly without cloning ug.points / ug.point_data
+    let n_pts = ug.points.len();
+    let mut old_to_new = vec![u32::MAX; n_pts];
+    let mut new_points = Vec::new();
+    let mut kept_indices = Vec::new();
+    let mut remap = |v: u32| -> u32 {
+        let vu = v as usize;
+        let mapped = old_to_new[vu];
+        if mapped != u32::MAX {
+            mapped
+        } else {
+            let id = new_points.len() as u32;
+            old_to_new[vu] = id;
+            new_points.push(ug.points[vu]);
+            kept_indices.push(vu);
+            id
+        }
+    };
+    for v in &mut verts {
+        *v = remap(*v);
+    }
+    for line in &mut lines {
+        for v in line {
+            *v = remap(*v);
+        }
+    }
+    let mut remapped_polys = paraviz_core::CellList::new();
+    let mut buf = Vec::with_capacity(8);
+    for poly in &polys {
+        buf.clear();
+        for &v in poly {
+            buf.push(remap(v));
+        }
+        remapped_polys.push(&buf);
+    }
+
+    PolyData {
+        points: new_points,
         verts,
         lines,
-        polys,
-        point_data: ug.point_data.clone(),
+        polys: remapped_polys,
+        point_data: ug.point_data.gather(&kept_indices),
         cell_data,
         ..Default::default()
-    })
+    }
 }
 
 #[cfg(test)]

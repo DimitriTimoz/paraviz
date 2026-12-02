@@ -1253,24 +1253,46 @@ impl<'a> SpatialSampler<'a> {
     /// Samples a 3D vector array at `pos`.
     pub(crate) fn sample_vec3(&self, array: &DataArray, pos: Vec3) -> Option<Vec3> {
         let weights = self.sample_weights(pos)?;
+        Some(Self::sample_vec3_with_weights(array, &weights))
+    }
+
+    /// Samples a 3D vector array using precomputed [`SampleWeights`].
+    #[inline]
+    pub(crate) fn sample_vec3_with_weights(array: &DataArray, weights: &SampleWeights) -> Vec3 {
         let nc = array.num_components;
         let mut x = 0.0f64;
         let mut y = 0.0f64;
         let mut z = 0.0f64;
-        for &(idx, w) in weights.as_slice() {
-            if w == 0.0 {
-                continue;
+        if let paraviz_core::ArrayData::F32(vals) = &array.data {
+            for &(idx, w) in weights.as_slice() {
+                if w == 0.0 {
+                    continue;
+                }
+                let base = idx * nc;
+                x += vals[base] as f64 * w;
+                if nc > 1 {
+                    y += vals[base + 1] as f64 * w;
+                }
+                if nc > 2 {
+                    z += vals[base + 2] as f64 * w;
+                }
             }
-            let base = idx * nc;
-            x += array.data.get_f64(base) * w;
-            if nc > 1 {
-                y += array.data.get_f64(base + 1) * w;
-            }
-            if nc > 2 {
-                z += array.data.get_f64(base + 2) * w;
+        } else {
+            for &(idx, w) in weights.as_slice() {
+                if w == 0.0 {
+                    continue;
+                }
+                let base = idx * nc;
+                x += array.data.get_f64(base) * w;
+                if nc > 1 {
+                    y += array.data.get_f64(base + 1) * w;
+                }
+                if nc > 2 {
+                    z += array.data.get_f64(base + 2) * w;
+                }
             }
         }
-        Some(Vec3::new(x as f32, y as f32, z as f32))
+        Vec3::new(x as f32, y as f32, z as f32)
     }
 }
 

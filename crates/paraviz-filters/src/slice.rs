@@ -655,57 +655,133 @@ fn slice_polydata(pd: &PolyData, origin: Vec3, normal: Vec3, crinkle: bool) -> P
     }
 
     // Slice triangles/polygons by the plane into line segments.
-    let tris = pd.triangulate();
-    let mut edge_map: FxHashMap<u64, u32> = FxHashMap::default();
-    let mut out_pts: Vec<[f32; 3]> = Vec::new();
-    let mut out_edges: Vec<(usize, usize, f64)> = Vec::new();
-    let mut lines: Vec<Vec<u32>> = Vec::new();
+    let owned_tris;
+    let tris: &[[u32; 3]] = if pd.strips.is_empty()
+        && let Some(t) = pd.polys.as_triangles()
+    {
+        t
+    } else {
+        owned_tris = pd.triangulate();
+        &owned_tris
+    };
 
-    for tri in tris {
-        let mut seg_verts: Vec<u32> = Vec::with_capacity(2);
-        for e in 0..3 {
-            let ia = tri[e] as usize;
-            let ib = tri[(e + 1) % 3] as usize;
-            let da = dists[ia];
-            let db = dists[ib];
-            if (da < 0.0 && db >= 0.0) || (db < 0.0 && da >= 0.0) || (da == 0.0 && db == 0.0) {
+    #[derive(Clone, Copy)]
+    enum RawSeg {
+        Cross {
+            ia0: u32,
+            ib0: u32,
+            t0: f64,
+            p0: [f32; 3],
+            ia1: u32,
+            ib1: u32,
+            t1: f64,
+            p1: [f32; 3],
+        },
+        OnPlane {
+            ia: u32,
+            ib: u32,
+        },
+    }
+
+    let collect_chunk = |chunk: &[[u32; 3]]| -> Vec<RawSeg> {
+        let mut out = Vec::new();
+        for &tri in chunk {
+            let mut count = 0usize;
+            let mut v_edges = [(0u32, 0u32, 0.0f64, [0.0f32; 3]); 2];
+            let mut on_plane = None;
+            for e in 0..3 {
+                let ia = tri[e] as usize;
+                let ib = tri[(e + 1) % 3] as usize;
+                let da = dists[ia];
+                let db = dists[ib];
                 if da == 0.0 && db == 0.0 {
-                    // Edge lies on plane
-                    let key_a = canonical_edge_key(ia as u32, ia as u32);
-                    let key_b = canonical_edge_key(ib as u32, ib as u32);
-                    let va = *edge_map.entry(key_a).or_insert_with(|| {
-                        let id = out_pts.len() as u32;
-                        out_pts.push(pd.points[ia]);
-                        out_edges.push((ia, ia, 0.0));
-                        id
-                    });
-                    let vb = *edge_map.entry(key_b).or_insert_with(|| {
-                        let id = out_pts.len() as u32;
-                        out_pts.push(pd.points[ib]);
-                        out_edges.push((ib, ib, 0.0));
-                        id
-                    });
-                    if va != vb {
-                        lines.push(vec![va, vb]);
-                    }
-                    seg_verts.clear();
+                    on_plane = Some((tri[e], tri[(e + 1) % 3]));
                     break;
                 }
-                let (t, pos) = interp_edge(&pd.points, ia, ib, da, db, 0.0);
-                let key = canonical_edge_key(ia as u32, ib as u32);
-                let vid = *edge_map.entry(key).or_insert_with(|| {
-                    let id = out_pts.len() as u32;
-                    out_pts.push(pos);
-                    out_edges.push((ia, ib, t));
-                    id
-                });
-                if !seg_verts.contains(&vid) {
-                    seg_verts.push(vid);
+                if (da < 0.0 && db >= 0.0) || (db < 0.0 && da >= 0.0) {
+                    let (t, pos) = interp_edge(&pd.points, ia, ib, da, db, 0.0);
+                    let (u, v, tt) = if ia <= ib {
+                        (tri[e], tri[(e + 1) % 3], t)
+                    } else {
+                        (tri[(e + 1) % 3], tri[e], 1.0 - t)
+                    };
+                    if count == 0 {
+                        v_edges[0] = (u, v, tt, pos);
+                        count = 1;
+                    } else if (u, v) != (v_edges[0].0, v_edges[0].1) {
+                        v_edges[1] = (u, v, tt, pos);
+                        count = 2;
+                        break;
+                    }
                 }
             }
+            if let Some((ia, ib)) = on_plane {
+                out.push(RawSeg::OnPlane { ia, ib });
+            } else if count == 2 {
+                out.push(RawSeg::Cross {
+                    ia0: v_edges[0].0,
+                    ib0: v_edges[0].1,
+                    t0: v_edges[0].2,
+                    p0: v_edges[0].3,
+                    ia1: v_edges[1].0,
+                    ib1: v_edges[1].1,
+                    t1: v_edges[1].2,
+                    p1: v_edges[1].3,
+                });
+            }
         }
-        if seg_verts.len() == 2 {
-            lines.push(seg_verts);
+        out
+    };
+
+    let raw_segs: Vec<RawSeg> = if tris.len() >= 16_384 {
+        tris.par_chunks(16_384)
+            .flat_map_iter(collect_chunk)
+            .collect()
+    } else {
+        collect_chunk(tris)
+    };
+
+    let mut edge_map: FxHashMap<u64, u32> =
+        FxHashMap::with_capacity_and_hasher(raw_segs.len() + 16, Default::default());
+    let mut out_pts: Vec<[f32; 3]> = Vec::with_capacity(raw_segs.len() + 16);
+    let mut out_edges: Vec<(usize, usize, f64)> = Vec::with_capacity(raw_segs.len() + 16);
+    let mut lines: Vec<Vec<u32>> = Vec::with_capacity(raw_segs.len());
+
+    let mut intern = |ia: u32, ib: u32, t: f64, pos: [f32; 3]| -> u32 {
+        let key = canonical_edge_key(ia, ib);
+        *edge_map.entry(key).or_insert_with(|| {
+            let id = out_pts.len() as u32;
+            out_pts.push(pos);
+            out_edges.push((ia as usize, ib as usize, t));
+            id
+        })
+    };
+
+    for seg in raw_segs {
+        match seg {
+            RawSeg::OnPlane { ia, ib } => {
+                let va = intern(ia, ia, 0.0, pd.points[ia as usize]);
+                let vb = intern(ib, ib, 0.0, pd.points[ib as usize]);
+                if va != vb {
+                    lines.push(vec![va, vb]);
+                }
+            }
+            RawSeg::Cross {
+                ia0,
+                ib0,
+                t0,
+                p0,
+                ia1,
+                ib1,
+                t1,
+                p1,
+            } => {
+                let va = intern(ia0, ib0, t0, p0);
+                let vb = intern(ia1, ib1, t1, p1);
+                if va != vb {
+                    lines.push(vec![va, vb]);
+                }
+            }
         }
     }
 

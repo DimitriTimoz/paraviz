@@ -250,6 +250,363 @@ fn avg_pts(pts: &[[f32; 3]], indices: &[u32]) -> [f32; 3] {
     (sum / indices.len() as f32).to_array()
 }
 
+const CALC_CHUNK: usize = 256;
+
+#[allow(clippy::large_enum_variant)]
+enum ChunkVal {
+    Scalar([f64; CALC_CHUNK]),
+    Vec3([[f64; 3]; CALC_CHUNK]),
+}
+
+impl ChunkVal {
+    #[inline]
+    fn into_scalar(self) -> [f64; CALC_CHUNK] {
+        match self {
+            Self::Scalar(a) => a,
+            Self::Vec3(v) => v.map(|p| p[0]),
+        }
+    }
+}
+
+#[inline]
+fn fill_coord_axis(
+    coords: &CoordSource<'_>,
+    start: usize,
+    len: usize,
+    axis: usize,
+    out: &mut [f64; CALC_CHUNK],
+) {
+    match coords {
+        CoordSource::ImagePoints(img) => {
+            let [nx, ny, _] = img.dimensions;
+            let origin = img.origin[axis];
+            let spacing = img.spacing[axis];
+            if axis == 0 {
+                let mut i = start % nx;
+                for dst in &mut out[..len] {
+                    *dst = ((origin + i as f64 * spacing) as f32) as f64;
+                    i += 1;
+                    if i == nx {
+                        i = 0;
+                    }
+                }
+            } else if axis == 1 {
+                let mut i = start % nx;
+                let mut j = (start / nx) % ny;
+                for dst in &mut out[..len] {
+                    *dst = ((origin + j as f64 * spacing) as f32) as f64;
+                    i += 1;
+                    if i == nx {
+                        i = 0;
+                        j += 1;
+                        if j == ny {
+                            j = 0;
+                        }
+                    }
+                }
+            } else {
+                let mut i = start % nx;
+                let mut rem = start / nx;
+                let mut j = rem % ny;
+                let mut k = rem / ny;
+                let _ = &mut rem;
+                for dst in &mut out[..len] {
+                    *dst = ((origin + k as f64 * spacing) as f32) as f64;
+                    i += 1;
+                    if i == nx {
+                        i = 0;
+                        j += 1;
+                        if j == ny {
+                            j = 0;
+                            k += 1;
+                        }
+                    }
+                }
+            }
+        }
+        CoordSource::Explicit(pts) => {
+            for (dst, p) in out[..len].iter_mut().zip(&pts[start..start + len]) {
+                *dst = p[axis] as f64;
+            }
+        }
+        CoordSource::Owned(pts) => {
+            for (dst, p) in out[..len].iter_mut().zip(&pts[start..start + len]) {
+                *dst = p[axis] as f64;
+            }
+        }
+        _ => {
+            for (k, dst) in out[..len].iter_mut().enumerate() {
+                *dst = coords.at(start + k)[axis] as f64;
+            }
+        }
+    }
+}
+
+fn eval_chunk(expr: &BoundExpr<'_>, start: usize, len: usize, coords: &CoordSource<'_>) -> ChunkVal {
+    match expr {
+        BoundExpr::Num(v) => ChunkVal::Scalar([*v; CALC_CHUNK]),
+        BoundExpr::CoordX => {
+            let mut out = [0.0f64; CALC_CHUNK];
+            fill_coord_axis(coords, start, len, 0, &mut out);
+            ChunkVal::Scalar(out)
+        }
+        BoundExpr::CoordY => {
+            let mut out = [0.0f64; CALC_CHUNK];
+            fill_coord_axis(coords, start, len, 1, &mut out);
+            ChunkVal::Scalar(out)
+        }
+        BoundExpr::CoordZ => {
+            let mut out = [0.0f64; CALC_CHUNK];
+            fill_coord_axis(coords, start, len, 2, &mut out);
+            ChunkVal::Scalar(out)
+        }
+        BoundExpr::Coords => {
+            let mut out = [[0.0f64; 3]; CALC_CHUNK];
+            for (k, dst) in out[..len].iter_mut().enumerate() {
+                let c = coords.at(start + k);
+                *dst = [c[0] as f64, c[1] as f64, c[2] as f64];
+            }
+            ChunkVal::Vec3(out)
+        }
+        BoundExpr::ScalarArray { slice, nc } => {
+            let mut out = [0.0f64; CALC_CHUNK];
+            match (*nc, *slice) {
+                (1, BoundSlice::F32(s)) => {
+                    for (dst, &src) in out[..len].iter_mut().zip(&s[start..start + len]) {
+                        *dst = src as f64;
+                    }
+                }
+                (1, BoundSlice::F64(s)) => {
+                    out[..len].copy_from_slice(&s[start..start + len]);
+                }
+                (nc, s) => {
+                    for (k, dst) in out[..len].iter_mut().enumerate() {
+                        *dst = s.get_f64((start + k) * nc);
+                    }
+                }
+            }
+            ChunkVal::Scalar(out)
+        }
+        BoundExpr::Vec3Array { slice, nc } => {
+            let mut out = [[0.0f64; 3]; CALC_CHUNK];
+            for (k, dst) in out[..len].iter_mut().enumerate() {
+                let base = (start + k) * *nc;
+                *dst = [
+                    slice.get_f64(base),
+                    slice.get_f64(base + 1),
+                    slice.get_f64(base + 2),
+                ];
+            }
+            ChunkVal::Vec3(out)
+        }
+        BoundExpr::Neg(inner) => match eval_chunk(inner, start, len, coords) {
+            ChunkVal::Scalar(mut a) => {
+                for x in &mut a[..len] {
+                    *x = -*x;
+                }
+                ChunkVal::Scalar(a)
+            }
+            ChunkVal::Vec3(mut v) => {
+                for p in &mut v[..len] {
+                    p[0] = -p[0];
+                    p[1] = -p[1];
+                    p[2] = -p[2];
+                }
+                ChunkVal::Vec3(v)
+            }
+        },
+        BoundExpr::Bin(op, a, b) => {
+            let mut va = eval_chunk(a, start, len, coords);
+            let vb = eval_chunk(b, start, len, coords);
+            match (op, &mut va, &vb) {
+                (BinOp::Add, ChunkVal::Vec3(u), ChunkVal::Vec3(v)) => {
+                    for k in 0..len {
+                        u[k][0] += v[k][0];
+                        u[k][1] += v[k][1];
+                        u[k][2] += v[k][2];
+                    }
+                    va
+                }
+                (BinOp::Sub, ChunkVal::Vec3(u), ChunkVal::Vec3(v)) => {
+                    for k in 0..len {
+                        u[k][0] -= v[k][0];
+                        u[k][1] -= v[k][1];
+                        u[k][2] -= v[k][2];
+                    }
+                    va
+                }
+                (BinOp::Mul, ChunkVal::Vec3(u), ChunkVal::Scalar(s)) => {
+                    for k in 0..len {
+                        let sk = s[k];
+                        u[k][0] *= sk;
+                        u[k][1] *= sk;
+                        u[k][2] *= sk;
+                    }
+                    va
+                }
+                (BinOp::Mul, ChunkVal::Scalar(s), ChunkVal::Vec3(u)) => {
+                    let mut out = [[0.0f64; 3]; CALC_CHUNK];
+                    for k in 0..len {
+                        let sk = s[k];
+                        out[k] = [u[k][0] * sk, u[k][1] * sk, u[k][2] * sk];
+                    }
+                    ChunkVal::Vec3(out)
+                }
+                (BinOp::Div, ChunkVal::Vec3(u), ChunkVal::Scalar(s)) => {
+                    for k in 0..len {
+                        let sk = s[k];
+                        u[k][0] /= sk;
+                        u[k][1] /= sk;
+                        u[k][2] /= sk;
+                    }
+                    va
+                }
+                _ => {
+                    let mut out = [0.0f64; CALC_CHUNK];
+                    let sa_buf;
+                    let sa: &[f64; CALC_CHUNK] = match &va {
+                        ChunkVal::Scalar(x) => x,
+                        ChunkVal::Vec3(v) => {
+                            sa_buf = v.map(|p| p[0]);
+                            &sa_buf
+                        }
+                    };
+                    let sb_buf;
+                    let sb: &[f64; CALC_CHUNK] = match &vb {
+                        ChunkVal::Scalar(x) => x,
+                        ChunkVal::Vec3(v) => {
+                            sb_buf = v.map(|p| p[0]);
+                            &sb_buf
+                        }
+                    };
+                    match op {
+                        BinOp::Add => {
+                            for k in 0..len {
+                                out[k] = sa[k] + sb[k];
+                            }
+                        }
+                        BinOp::Sub => {
+                            for k in 0..len {
+                                out[k] = sa[k] - sb[k];
+                            }
+                        }
+                        BinOp::Mul => {
+                            for k in 0..len {
+                                out[k] = sa[k] * sb[k];
+                            }
+                        }
+                        BinOp::Div => {
+                            for k in 0..len {
+                                out[k] = sa[k] / sb[k];
+                            }
+                        }
+                        BinOp::Pow => {
+                            for k in 0..len {
+                                out[k] = sa[k].powf(sb[k]);
+                            }
+                        }
+                    }
+                    ChunkVal::Scalar(out)
+                }
+            }
+        }
+        BoundExpr::Call(builtin, args) => match builtin {
+            BuiltinFn::Mag => match eval_chunk(&args[0], start, len, coords) {
+                ChunkVal::Scalar(mut a) => {
+                    for x in &mut a[..len] {
+                        *x = x.abs();
+                    }
+                    ChunkVal::Scalar(a)
+                }
+                ChunkVal::Vec3(v) => {
+                    let mut out = [0.0f64; CALC_CHUNK];
+                    for k in 0..len {
+                        let p = v[k];
+                        out[k] = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                    }
+                    ChunkVal::Scalar(out)
+                }
+            },
+            BuiltinFn::Sin
+            | BuiltinFn::Cos
+            | BuiltinFn::Tan
+            | BuiltinFn::Sqrt
+            | BuiltinFn::Abs
+            | BuiltinFn::Exp
+            | BuiltinFn::Ln => {
+                let mut out = match eval_chunk(&args[0], start, len, coords) {
+                    ChunkVal::Scalar(a) => a,
+                    ChunkVal::Vec3(v) => v.map(|p| p[0]),
+                };
+                match builtin {
+                    BuiltinFn::Sin => {
+                        for x in &mut out[..len] {
+                            *x = x.sin();
+                        }
+                    }
+                    BuiltinFn::Cos => {
+                        for x in &mut out[..len] {
+                            *x = x.cos();
+                        }
+                    }
+                    BuiltinFn::Tan => {
+                        for x in &mut out[..len] {
+                            *x = x.tan();
+                        }
+                    }
+                    BuiltinFn::Sqrt => {
+                        for x in &mut out[..len] {
+                            *x = x.sqrt();
+                        }
+                    }
+                    BuiltinFn::Abs => {
+                        for x in &mut out[..len] {
+                            *x = x.abs();
+                        }
+                    }
+                    BuiltinFn::Exp => {
+                        for x in &mut out[..len] {
+                            *x = x.exp();
+                        }
+                    }
+                    BuiltinFn::Ln => {
+                        for x in &mut out[..len] {
+                            *x = x.ln();
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                ChunkVal::Scalar(out)
+            }
+            BuiltinFn::Min => {
+                let mut out = eval_chunk(&args[0], start, len, coords).into_scalar();
+                let sb = eval_chunk(&args[1], start, len, coords).into_scalar();
+                for k in 0..len {
+                    out[k] = out[k].min(sb[k]);
+                }
+                ChunkVal::Scalar(out)
+            }
+            BuiltinFn::Max => {
+                let mut out = eval_chunk(&args[0], start, len, coords).into_scalar();
+                let sb = eval_chunk(&args[1], start, len, coords).into_scalar();
+                for k in 0..len {
+                    out[k] = out[k].max(sb[k]);
+                }
+                ChunkVal::Scalar(out)
+            }
+            BuiltinFn::Clamp => {
+                let mut out = eval_chunk(&args[0], start, len, coords).into_scalar();
+                let slo = eval_chunk(&args[1], start, len, coords).into_scalar();
+                let shi = eval_chunk(&args[2], start, len, coords).into_scalar();
+                for k in 0..len {
+                    out[k] = out[k].clamp(slo[k], shi[k]);
+                }
+                ChunkVal::Scalar(out)
+            }
+        },
+    }
+}
+
 fn eval_ast_on_field(
     ast: &Expr,
     coords: &CoordSource<'_>,
@@ -265,20 +622,48 @@ fn eval_ast_on_field(
     let first = eval_bound(&bound, 0, coords);
     match first {
         Val::Scalar(_) => {
-            let vals: Vec<f32> = (0..n)
-                .into_par_iter()
-                .map(|i| eval_bound(&bound, i, coords).as_scalar() as f32)
-                .collect();
+            let mut vals = vec![0.0f32; n];
+            vals.par_chunks_mut(CALC_CHUNK)
+                .enumerate()
+                .for_each(|(chunk_idx, dst)| {
+                    let start = chunk_idx * CALC_CHUNK;
+                    let len = dst.len();
+                    match eval_chunk(&bound, start, len, coords) {
+                        ChunkVal::Scalar(src) => {
+                            for (d, &s) in dst.iter_mut().zip(&src[..len]) {
+                                *d = s as f32;
+                            }
+                        }
+                        ChunkVal::Vec3(src) => {
+                            for (d, s) in dst.iter_mut().zip(&src[..len]) {
+                                *d = s[0] as f32;
+                            }
+                        }
+                    }
+                });
             Ok(DataArray::scalars_f32(result_name, vals))
         }
         Val::Vec3(_) => {
-            let vals: Vec<[f32; 3]> = (0..n)
-                .into_par_iter()
-                .map(|i| match eval_bound(&bound, i, coords) {
-                    Val::Vec3(v) => [v[0] as f32, v[1] as f32, v[2] as f32],
-                    Val::Scalar(v) => [v as f32, v as f32, v as f32],
-                })
-                .collect();
+            let mut vals = vec![[0.0f32; 3]; n];
+            vals.par_chunks_mut(CALC_CHUNK)
+                .enumerate()
+                .for_each(|(chunk_idx, dst)| {
+                    let start = chunk_idx * CALC_CHUNK;
+                    let len = dst.len();
+                    match eval_chunk(&bound, start, len, coords) {
+                        ChunkVal::Vec3(src) => {
+                            for (d, s) in dst.iter_mut().zip(&src[..len]) {
+                                *d = [s[0] as f32, s[1] as f32, s[2] as f32];
+                            }
+                        }
+                        ChunkVal::Scalar(src) => {
+                            for (d, &s) in dst.iter_mut().zip(&src[..len]) {
+                                let f = s as f32;
+                                *d = [f, f, f];
+                            }
+                        }
+                    }
+                });
             Ok(DataArray::vectors_f32(result_name, vals))
         }
     }

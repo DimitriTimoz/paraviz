@@ -350,9 +350,7 @@ fn trace_streamlines(
                         let Some(w_next) = sampler.sample_weights(next_pos) else {
                             break;
                         };
-                        let Some(v_next) = sampler.sample_vec3(vec_arr, next_pos) else {
-                            break;
-                        };
+                        let v_next = SpatialSampler::sample_vec3_with_weights(vec_arr, &w_next);
                         let next_speed = v_next.length();
                         let ds = (next_pos - pos).length();
                         if ds < 1e-8 {
