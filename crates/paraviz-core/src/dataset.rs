@@ -1339,7 +1339,7 @@ impl DataSet {
                 d.points.len() * 12
                     + d.verts.len() * 4
                     + d.lines.iter().map(|l| l.len() * 4).sum::<usize>()
-                    + d.polys.iter().map(|p| p.len() * 4).sum::<usize>()
+                    + (d.polys.connectivity().len() + d.polys.offsets().len()) * 4
                     + d.strips.iter().map(|s| s.len() * 4).sum::<usize>()
                     + field_bytes(&d.point_data)
                     + field_bytes(&d.cell_data)

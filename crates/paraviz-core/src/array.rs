@@ -376,6 +376,15 @@ impl DataArray {
         [x, y, z]
     }
 
+    /// Returns a zero-copy `&[f32]` slice if this is a 1-component `F32` array.
+    #[inline]
+    pub fn as_f32_slice(&self) -> Option<&[f32]> {
+        match (self.num_components, &self.data) {
+            (1, ArrayData::F32(values)) => Some(values.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Computes `(min, max)` range for component `component` (or magnitude when `component == None`).
     pub fn range(&self, component: Option<usize>) -> (f64, f64) {
         let n = self.num_tuples();
@@ -402,6 +411,25 @@ impl DataArray {
                 );
             return (lo as f64, hi as f64);
         }
+        if let (1, ArrayData::F64(values)) = (self.num_components, &self.data) {
+            return values
+                .par_chunks(16_384)
+                .map(|chunk| {
+                    let mut lo = f64::INFINITY;
+                    let mut hi = f64::NEG_INFINITY;
+                    for &value in chunk {
+                        if value.is_finite() {
+                            lo = lo.min(value);
+                            hi = hi.max(value);
+                        }
+                    }
+                    (lo, hi)
+                })
+                .reduce(
+                    || (f64::INFINITY, f64::NEG_INFINITY),
+                    |(lo_a, hi_a), (lo_b, hi_b)| (lo_a.min(lo_b), hi_a.max(hi_b)),
+                );
+        }
         (0..n)
             .into_par_iter()
             .map(|i| {
@@ -425,6 +453,12 @@ impl DataArray {
 
     /// Extracts scalar magnitudes (or single scalar component) across all tuples as `Vec<f32>`.
     pub fn to_scalar_f32(&self, component: Option<usize>) -> Vec<f32> {
+        if let (1, ArrayData::F32(values)) = (self.num_components, &self.data) {
+            return values.clone();
+        }
+        if let (1, ArrayData::F64(values)) = (self.num_components, &self.data) {
+            return values.par_iter().map(|&v| v as f32).collect();
+        }
         let n = self.num_tuples();
         (0..n)
             .into_par_iter()
