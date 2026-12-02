@@ -127,8 +127,8 @@ pub fn write_metaimage(path: impl AsRef<Path>, img: &ImageData) -> Result<()> {
         .and_then(|n| img.point_data.get(n))
         .or_else(|| img.point_data.arrays().first())
         .ok_or_else(|| IoError::InvalidData("ImageData has no point scalars".into()))?;
-    let scalars = arr.to_scalar_f32(None);
-    let mut f = fs::File::create(path)?;
+    let file = fs::File::create(path)?;
+    let mut f = std::io::BufWriter::with_capacity(256 * 1024, file);
     writeln!(f, "ObjectType = Image")?;
     writeln!(f, "NDims = 3")?;
     writeln!(f, "BinaryData = True")?;
@@ -151,9 +151,24 @@ pub fn write_metaimage(path: impl AsRef<Path>, img: &ImageData) -> Result<()> {
     )?;
     writeln!(f, "ElementType = MET_FLOAT")?;
     writeln!(f, "ElementDataFile = LOCAL")?;
-    for v in scalars {
-        f.write_all(&v.to_le_bytes())?;
+    let owned;
+    let slice: &[f32] = if let Some(s) = arr.as_f32_slice() {
+        s
+    } else {
+        owned = arr.to_scalar_f32(None);
+        &owned
+    };
+    #[cfg(target_endian = "little")]
+    {
+        f.write_all(bytemuck::cast_slice(slice))?;
     }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &v in slice {
+            f.write_all(&v.to_le_bytes())?;
+        }
+    }
+    f.flush()?;
     Ok(())
 }
 

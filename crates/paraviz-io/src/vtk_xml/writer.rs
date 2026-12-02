@@ -38,7 +38,7 @@ pub fn write_vtk_xml_with_format(
     );
 
     let file = fs::File::create(path)?;
-    let mut w = BufWriter::new(file);
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
 
     let compressor_attr = if is_compressed {
         " compressor=\"vtkZLibDataCompressor\""
@@ -254,7 +254,7 @@ pub fn write_vtm(
         .unwrap_or("multiblock");
 
     let file = fs::File::create(path)?;
-    let mut w = BufWriter::new(file);
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
     writeln!(w, "<?xml version=\"1.0\"?>")?;
     writeln!(
         w,
@@ -290,7 +290,7 @@ pub fn write_pvd_series(path: impl AsRef<Path>, series: &[(f64, DataSet)]) -> Re
         .unwrap_or("series");
 
     let file = fs::File::create(path)?;
-    let mut w = BufWriter::new(file);
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
     writeln!(w, "<?xml version=\"1.0\"?>")?;
     writeln!(
         w,
@@ -422,24 +422,75 @@ fn write_xml_data_array(
                 format,
                 VtkXmlFormat::BinaryZlib | VtkXmlFormat::BinaryCompressed
             );
-            let block = encode_vtk_binary_block(&array_data_to_le_bytes(&arr.data), compressed)?;
-            let b64 = BASE64.encode(&block);
             writeln!(
                 w,
                 "{indent}<DataArray type=\"{vtk_ty}\" Name=\"{name}\" NumberOfComponents=\"{nc}\" format=\"binary\">"
             )?;
-            writeln!(w, "{indent}  {b64}")?;
+            write!(w, "{indent}  ")?;
+            let raw = array_data_to_le_bytes(&arr.data);
+            if !compressed {
+                write_base64_vtk_raw(w.by_ref(), &raw)?;
+            } else {
+                let block = encode_vtk_binary_block(&raw, true)?;
+                write_base64_chunks(w.by_ref(), &block)?;
+            }
+            writeln!(w)?;
             writeln!(w, "{indent}</DataArray>")?;
         }
         VtkXmlFormat::Appended | VtkXmlFormat::AppendedCompressed => {
             let compressed = format == VtkXmlFormat::AppendedCompressed;
             let offset = appended_buf.len();
-            let block = encode_vtk_binary_block(&array_data_to_le_bytes(&arr.data), compressed)?;
-            appended_buf.extend_from_slice(&block);
+            let raw = array_data_to_le_bytes(&arr.data);
+            if !compressed {
+                appended_buf.reserve(8 + raw.len());
+                appended_buf.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+                appended_buf.extend_from_slice(&raw);
+            } else {
+                let block = encode_vtk_binary_block(&raw, true)?;
+                appended_buf.extend_from_slice(&block);
+            }
             writeln!(
                 w,
                 "{indent}<DataArray type=\"{vtk_ty}\" Name=\"{name}\" NumberOfComponents=\"{nc}\" format=\"appended\" offset=\"{offset}\"/>"
             )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_base64_chunks(w: &mut impl Write, data: &[u8]) -> Result<()> {
+    // 49_152 is a multiple of 3 (no mid-stream '=' padding), encoding to 65_536 bytes.
+    const CHUNK_IN: usize = 49_152;
+    let mut out = vec![0u8; (CHUNK_IN / 3) * 4 + 4];
+    for chunk in data.chunks(CHUNK_IN) {
+        let written = BASE64
+            .encode_slice(chunk, &mut out)
+            .map_err(|e| IoError::InvalidData(format!("Base64 encode error: {e}")))?;
+        w.write_all(&out[..written])?;
+    }
+    Ok(())
+}
+
+fn write_base64_vtk_raw(w: &mut impl Write, raw: &[u8]) -> Result<()> {
+    // Prepend 8-byte UInt64 byte-length header without copying `raw`.
+    const CHUNK_IN: usize = 49_152;
+    let mut in_buf = vec![0u8; CHUNK_IN];
+    let mut out = vec![0u8; (CHUNK_IN / 3) * 4 + 4];
+    let hdr = (raw.len() as u64).to_le_bytes();
+    let first_take = raw.len().min(CHUNK_IN - 8);
+    in_buf[..8].copy_from_slice(&hdr);
+    in_buf[8..8 + first_take].copy_from_slice(&raw[..first_take]);
+    let first_len = 8 + first_take;
+    let written = BASE64
+        .encode_slice(&in_buf[..first_len], &mut out)
+        .map_err(|e| IoError::InvalidData(format!("Base64 encode error: {e}")))?;
+    w.write_all(&out[..written])?;
+    if first_take < raw.len() {
+        for chunk in raw[first_take..].chunks(CHUNK_IN) {
+            let written = BASE64
+                .encode_slice(chunk, &mut out)
+                .map_err(|e| IoError::InvalidData(format!("Base64 encode error: {e}")))?;
+            w.write_all(&out[..written])?;
         }
     }
     Ok(())
@@ -482,66 +533,37 @@ fn encode_vtk_binary_block(raw: &[u8], compressed: bool) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn array_data_to_le_bytes(data: &ArrayData) -> Vec<u8> {
-    match data {
-        ArrayData::I8(v) => v.iter().map(|&x| x as u8).collect(),
-        ArrayData::U8(v) => v.clone(),
-        ArrayData::I16(v) => {
-            let mut out = Vec::with_capacity(v.len() * 2);
-            for &x in v {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-            out
+fn array_data_to_le_bytes(data: &ArrayData) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(target_endian = "little")]
+    {
+        match data {
+            ArrayData::I8(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+            ArrayData::U8(v) => std::borrow::Cow::Borrowed(v.as_slice()),
+            ArrayData::I16(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+            ArrayData::U16(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+            ArrayData::I32(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+            ArrayData::U32(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+            ArrayData::I64(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+            ArrayData::U64(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+            ArrayData::F32(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
+            ArrayData::F64(v) => std::borrow::Cow::Borrowed(bytemuck::cast_slice(v)),
         }
-        ArrayData::U16(v) => {
-            let mut out = Vec::with_capacity(v.len() * 2);
-            for &x in v {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-            out
-        }
-        ArrayData::I32(v) => {
-            let mut out = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-            out
-        }
-        ArrayData::U32(v) => {
-            let mut out = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-            out
-        }
-        ArrayData::I64(v) => {
-            let mut out = Vec::with_capacity(v.len() * 8);
-            for &x in v {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-            out
-        }
-        ArrayData::U64(v) => {
-            let mut out = Vec::with_capacity(v.len() * 8);
-            for &x in v {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-            out
-        }
-        ArrayData::F32(v) => {
-            let mut out = Vec::with_capacity(v.len() * 4);
-            for &x in v {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-            out
-        }
-        ArrayData::F64(v) => {
-            let mut out = Vec::with_capacity(v.len() * 8);
-            for &x in v {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-            out
-        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let out = match data {
+            ArrayData::I8(v) => v.iter().map(|&x| x as u8).collect(),
+            ArrayData::U8(v) => v.clone(),
+            ArrayData::I16(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ArrayData::U16(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ArrayData::I32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ArrayData::U32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ArrayData::I64(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ArrayData::U64(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ArrayData::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ArrayData::F64(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        };
+        std::borrow::Cow::Owned(out)
     }
 }
 

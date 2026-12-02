@@ -732,7 +732,7 @@ impl<'a> LegacyCursor<'a> {
         None
     }
 
-    fn next_ascii_token(&mut self) -> Result<String> {
+    fn next_ascii_token(&mut self) -> Result<&'a str> {
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
             self.pos += 1;
         }
@@ -745,7 +745,8 @@ impl<'a> LegacyCursor<'a> {
         while self.pos < self.bytes.len() && !self.bytes[self.pos].is_ascii_whitespace() {
             self.pos += 1;
         }
-        Ok(String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned())
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| IoError::Parse("Non-UTF8 VTK ASCII numeric token".into()))
     }
 
     fn consume_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -1009,7 +1010,7 @@ pub fn write_vtk_legacy_with_format(
     format: VtkLegacyFormat,
 ) -> Result<()> {
     let file = fs::File::create(path)?;
-    let mut w = BufWriter::new(file);
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
 
     writeln!(w, "# vtk DataFile Version 4.2")?;
     writeln!(w, "ParaViz output")?;

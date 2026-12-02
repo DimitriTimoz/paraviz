@@ -145,16 +145,21 @@ fn read_stl_ascii_str(text: &str) -> Result<PolyData> {
 
 struct StlMeshBuilder {
     points: Vec<[f32; 3]>,
-    point_map: HashMap<[u32; 3], u32>,
-    polys: Vec<Vec<u32>>,
+    point_map: rustc_hash::FxHashMap<[u32; 3], u32>,
+    polys: paraviz_core::CellList,
 }
 
 impl StlMeshBuilder {
     fn with_capacity(tris: usize) -> Self {
+        let mut polys = paraviz_core::CellList::new();
+        polys.reserve_exact_triangles(tris);
         Self {
             points: Vec::with_capacity(tris / 2 + 4),
-            point_map: HashMap::with_capacity(tris / 2 + 4),
-            polys: Vec::with_capacity(tris),
+            point_map: rustc_hash::FxHashMap::with_capacity_and_hasher(
+                tris / 2 + 4,
+                Default::default(),
+            ),
+            polys,
         }
     }
 
@@ -174,13 +179,13 @@ impl StlMeshBuilder {
         let i0 = self.intern(v0);
         let i1 = self.intern(v1);
         let i2 = self.intern(v2);
-        self.polys.push(vec![i0, i1, i2]);
+        self.polys.push_triangle([i0, i1, i2]);
     }
 
     fn finish(self) -> PolyData {
         let mut poly = PolyData {
             points: self.points,
-            polys: self.polys.into(),
+            polys: self.polys,
             ..Default::default()
         };
         // vtkSTLReader exposes a per-cell solid id, not normals arrays.

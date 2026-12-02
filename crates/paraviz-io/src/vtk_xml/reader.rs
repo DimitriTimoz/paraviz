@@ -1200,6 +1200,14 @@ fn split_connectivity(conn: &[u32], offsets: &[u32], point_base: u32) -> Vec<Vec
 }
 
 fn extract_appended_data(bytes: &[u8]) -> ExtractedAppended<'_> {
+    let tail_start = bytes.len().saturating_sub(4096);
+    if rfind_subslice(&bytes[tail_start..], b"</AppendedData>").is_none() {
+        return ExtractedAppended {
+            xml_bytes: Cow::Borrowed(bytes),
+            encoding: AppendedEncoding::Raw,
+            data: &[],
+        };
+    }
     let open_pos = find_subslice(bytes, b"<AppendedData");
     let Some(open_pos) = open_pos else {
         return ExtractedAppended {
@@ -1396,7 +1404,7 @@ fn decode_data_array(
 /// Decodes VTK inline base64 text, handling both a single continuous base64 stream and
 /// concatenated base64 chunks (where `=` padding appears mid-stream between header and payload).
 fn decode_vtk_base64_stream(text: &str) -> Result<Vec<u8>> {
-    let raw = text.as_bytes();
+    let raw = text.trim().as_bytes();
     let cleaned_buf;
     let bytes: &[u8] = if raw.iter().any(u8::is_ascii_whitespace) {
         let mut buf = Vec::with_capacity(raw.len());
@@ -1411,17 +1419,16 @@ fn decode_vtk_base64_stream(text: &str) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3 + 4);
     let mut start = 0usize;
-    let mut i = 0usize;
-    while i + 4 <= bytes.len() {
-        let quad = &bytes[i..i + 4];
-        if quad.contains(&b'=') {
-            BASE64.decode_vec(&bytes[start..i + 4], &mut out)?;
-            start = i + 4;
+    while start < bytes.len() {
+        if let Some(eq_rel) = bytes[start..].iter().position(|&b| b == b'=') {
+            let quad_end = ((start + eq_rel) / 4 + 1) * 4;
+            let end = quad_end.min(bytes.len());
+            BASE64.decode_vec(&bytes[start..end], &mut out)?;
+            start = end;
+        } else {
+            BASE64.decode_vec(&bytes[start..], &mut out)?;
+            break;
         }
-        i += 4;
-    }
-    if start < bytes.len() {
-        BASE64.decode_vec(&bytes[start..], &mut out)?;
     }
     Ok(out)
 }
