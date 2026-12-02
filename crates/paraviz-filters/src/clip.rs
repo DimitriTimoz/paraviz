@@ -2,8 +2,8 @@
 
 use crate::contour::interp_edge_pos;
 use crate::util::{
-    canonical_edge_key, compact_polydata_points, compact_unstructured_points,
-    interpolate_field_data_edges, merge_polydata, FxHashMap, GridPoints,
+    canonical_edge_key, compact_polydata_points, interpolate_field_data_edges, merge_polydata,
+    FxHashMap, GridPoints,
 };
 use glam::Vec3;
 use paraviz_core::{
@@ -200,26 +200,6 @@ struct EdgeCache<'a> {
 }
 
 impl<'a> EdgeCache<'a> {
-    fn new(orig_points: &'a [[f32; 3]], vals: &'a [f64]) -> Self {
-        let n = orig_points.len();
-        let mut out_edges = Vec::with_capacity(n);
-        for i in 0..n {
-            out_edges.push((i, i, 0.0));
-        }
-        Self {
-            orig_points: GridPoints::Explicit {
-                points: orig_points,
-                nx: n,
-                ny: 1,
-            },
-            vals,
-            out_points: orig_points.to_vec(),
-            out_edges,
-            edge_map: FxHashMap::default(),
-            vert_remap: Vec::new(),
-        }
-    }
-
     fn new_lazy(orig_points: GridPoints<'a>, vals: &'a [f64]) -> Self {
         let n = orig_points.len();
         Self {
@@ -304,7 +284,14 @@ fn clip_polydata(
         });
     }
 
-    let mut cache = EdgeCache::new(&pd.points, &vals);
+    let mut cache = EdgeCache::new_lazy(
+        GridPoints::Explicit {
+            points: &pd.points,
+            nx: pd.points.len(),
+            ny: 1,
+        },
+        &vals,
+    );
     let mut out_polys = paraviz_core::CellList::new();
     let mut out_lines: Vec<Vec<u32>> = Vec::new();
     let out_verts: Vec<u32> = pd
@@ -312,6 +299,7 @@ fn clip_polydata(
         .iter()
         .copied()
         .filter(|&v| vals[v as usize] >= 0.0)
+        .map(|v| cache.vertex_id(v as usize))
         .collect();
 
     // Sutherland-Hodgman polygon clipping against f(p) >= 0.
@@ -319,6 +307,21 @@ fn clip_polydata(
     let mut clip_one = |poly: &[u32]| {
         if poly.len() < 3 {
             return;
+        }
+        if poly.len() == 3 {
+            let (i0, i1, i2) = (poly[0] as usize, poly[1] as usize, poly[2] as usize);
+            let (d0, d1, d2) = (vals[i0] >= 0.0, vals[i1] >= 0.0, vals[i2] >= 0.0);
+            if d0 && d1 && d2 {
+                out_polys.push_triangle([
+                    cache.vertex_id(i0),
+                    cache.vertex_id(i1),
+                    cache.vertex_id(i2),
+                ]);
+                return;
+            }
+            if !d0 && !d1 && !d2 {
+                return;
+            }
         }
         output.clear();
         let n = poly.len();
@@ -330,7 +333,7 @@ fn clip_polydata(
             let c_in = dc >= 0.0;
             let n_in = dn >= 0.0;
             if c_in {
-                output.push(cur as u32);
+                output.push(cache.vertex_id(cur));
                 if !n_in {
                     output.push(cache.get_or_insert_intersection(cur, nxt));
                 }
@@ -375,13 +378,13 @@ fn clip_polydata(
             match (da >= 0.0, db >= 0.0) {
                 (true, true) => {
                     if cur_seg.is_empty() {
-                        cur_seg.push(ia as u32);
+                        cur_seg.push(cache.vertex_id(ia));
                     }
-                    cur_seg.push(ib as u32);
+                    cur_seg.push(cache.vertex_id(ib));
                 }
                 (true, false) => {
                     if cur_seg.is_empty() {
-                        cur_seg.push(ia as u32);
+                        cur_seg.push(cache.vertex_id(ia));
                     }
                     let mid = cache.get_or_insert_intersection(ia, ib);
                     cur_seg.push(mid);
@@ -390,7 +393,7 @@ fn clip_polydata(
                 (false, true) => {
                     let mid = cache.get_or_insert_intersection(ia, ib);
                     cur_seg.push(mid);
-                    cur_seg.push(ib as u32);
+                    cur_seg.push(cache.vertex_id(ib));
                 }
                 (false, false) => {}
             }
@@ -401,14 +404,14 @@ fn clip_polydata(
     }
 
     let pdata = interpolate_field_data_edges(&pd.point_data, &cache.out_edges);
-    let mut out = compact_polydata_points(PolyData {
+    let mut out = PolyData {
         points: cache.out_points,
         verts: out_verts,
         lines: out_lines,
         polys: out_polys,
         point_data: pdata,
         ..Default::default()
-    });
+    };
     if pd.point_data.active_normals_array().is_some() && !out.polys.is_empty() {
         out.compute_normals();
     }
@@ -518,7 +521,7 @@ fn clip_structured(
     if !cell_data.is_empty() && !out_cell_indices.is_empty() {
         ug.cell_data = cell_data.gather(&out_cell_indices);
     }
-    compact_unstructured_points(ug)
+    ug
 }
 
 fn clip_unstructured(
@@ -533,8 +536,16 @@ fn clip_unstructured(
     }
     let vals = eval_signed(&in_ug.points, func, sign);
     let mut ug = UnstructuredGrid::new();
-    let mut cache = EdgeCache::new(&in_ug.points, &vals);
+    let mut cache = EdgeCache::new_lazy(
+        GridPoints::Explicit {
+            points: &in_ug.points,
+            nx: in_ug.points.len(),
+            ny: 1,
+        },
+        &vals,
+    );
     let mut out_cell_indices = Vec::new();
+    let mut remapped_buf = Vec::with_capacity(16);
 
     for cell_idx in 0..n_cells {
         let ct = in_ug.cell_types[cell_idx];
@@ -552,7 +563,11 @@ fn clip_unstructured(
             continue;
         }
         if all_in || crinkle {
-            ug.push_cell(ct, pts);
+            remapped_buf.clear();
+            for &vi in pts {
+                remapped_buf.push(cache.vertex_id(vi as usize));
+            }
+            ug.push_cell(ct, &remapped_buf);
             out_cell_indices.push(cell_idx);
             continue;
         }
@@ -580,7 +595,7 @@ fn clip_unstructured(
                 let cin = vals[c] >= 0.0;
                 let nin = vals[nx] >= 0.0;
                 if cin {
-                    poly.push(c as u32);
+                    poly.push(cache.vertex_id(c));
                     if !nin {
                         poly.push(cache.get_or_insert_intersection(c, nx));
                     }
@@ -606,7 +621,7 @@ fn clip_unstructured(
     if !in_ug.cell_data.is_empty() && !out_cell_indices.is_empty() {
         ug.cell_data = in_ug.cell_data.gather(&out_cell_indices);
     }
-    compact_unstructured_points(ug)
+    ug
 }
 
 /// Pushes a tetrahedron `[a, b, c, d]` ensuring its orientation matches `expected_positive`.

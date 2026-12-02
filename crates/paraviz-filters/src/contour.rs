@@ -658,7 +658,7 @@ const EDGE_TABLE: [u16; 256] = [
 
 /// Complete 256-case Marching Cubes triangle edge table (Paul Bourke).
 #[rustfmt::skip]
-const TRI_TABLE: [[i8; 16]; 256] = [
+pub(crate) const TRI_TABLE: [[i8; 16]; 256] = [
     [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
     [0, 8, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
     [0, 1, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],

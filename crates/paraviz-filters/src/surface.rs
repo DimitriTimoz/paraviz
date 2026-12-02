@@ -396,68 +396,143 @@ impl FaceVerts {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CompactFace {
+    key: [u32; 4],
+    cell_idx: u32,
+    face_idx: u8,
+}
+
+#[inline]
+fn sort4(mut a: [u32; 4]) -> [u32; 4] {
+    if a[0] > a[1] {
+        a.swap(0, 1);
+    }
+    if a[2] > a[3] {
+        a.swap(2, 3);
+    }
+    if a[0] > a[2] {
+        a.swap(0, 2);
+    }
+    if a[1] > a[3] {
+        a.swap(1, 3);
+    }
+    if a[1] > a[2] {
+        a.swap(1, 2);
+    }
+    a
+}
+
+type LargeFace = (FaceKey, FaceVerts, usize);
+type FaceTile = (Vec<CompactFace>, Vec<LargeFace>);
+
 fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
     let n_cells = ug.num_cells();
     if n_cells == 0 {
         return PolyData::new();
     }
 
-    // Extract faces of 3D cells in parallel per tile (avoids per-cell Vec::new() allocations).
+    // Extract faces of 3D cells in parallel per tile using compact 24-byte keys.
     const TILE: usize = 1024;
-    let face_tiles: Vec<Vec<(FaceKey, FaceVerts, usize)>> = (0..n_cells.div_ceil(TILE))
+    let face_tiles: Vec<FaceTile> = (0..n_cells
+        .div_ceil(TILE))
         .into_par_iter()
         .map(|tile| {
             let start = tile * TILE;
             let end = (start + TILE).min(n_cells);
-            let mut local = Vec::new();
+            let mut local_compact = Vec::with_capacity((end - start) * 6);
+            let mut local_large = Vec::new();
             for cell_idx in start..end {
                 let ct = ug.cell_types[cell_idx];
                 if ct.dimension() != 3 {
                     continue;
                 }
                 let pts = ug.cell_points(cell_idx);
-                for f in ct.faces(pts.len()) {
+                for (face_idx, f) in ct.faces(pts.len()).into_iter().enumerate() {
                     let len = f.len();
-                    let verts = FaceVerts::from_iter(f.into_iter().map(|li| pts[li]), len);
-                    let key = FaceKey::from_slice(verts.as_slice());
-                    local.push((key, verts, cell_idx));
+                    if len <= 4 && face_idx <= u8::MAX as usize {
+                        let key = match len {
+                            3 => sort4([pts[f[0]], pts[f[1]], pts[f[2]], u32::MAX]),
+                            4 => sort4([pts[f[0]], pts[f[1]], pts[f[2]], pts[f[3]]]),
+                            _ => {
+                                let mut arr = [u32::MAX; 4];
+                                for (k, &li) in f.iter().enumerate() {
+                                    arr[k] = pts[li];
+                                }
+                                sort4(arr)
+                            }
+                        };
+                        local_compact.push(CompactFace {
+                            key,
+                            cell_idx: cell_idx as u32,
+                            face_idx: face_idx as u8,
+                        });
+                    } else {
+                        let verts = FaceVerts::from_iter(f.iter().map(|&li| pts[li]), len);
+                        let key = FaceKey::from_slice(verts.as_slice());
+                        local_large.push((key, verts, cell_idx));
+                    }
                 }
             }
-            local
+            (local_compact, local_large)
         })
         .collect();
 
-    let total_candidates: usize = face_tiles.iter().map(Vec::len).sum();
-    let mut candidates: Vec<(FaceKey, FaceVerts, usize)> = Vec::with_capacity(total_candidates);
-    for tile in face_tiles {
-        candidates.extend(tile);
+    let total_compact: usize = face_tiles.iter().map(|t| t.0.len()).sum();
+    let total_large: usize = face_tiles.iter().map(|t| t.1.len()).sum();
+    let mut compact_faces: Vec<CompactFace> = Vec::with_capacity(total_compact);
+    let mut large_faces: Vec<(FaceKey, FaceVerts, usize)> = Vec::with_capacity(total_large);
+    for (c, l) in face_tiles {
+        compact_faces.extend(c);
+        large_faces.extend(l);
     }
-    candidates.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    let mut boundary_faces: Vec<(usize, FaceVerts)> = Vec::new();
+    compact_faces.par_sort_unstable_by_key(|f| f.key);
+
+    let mut boundary_compact: Vec<(u32, u8)> = Vec::new();
     {
         let mut i = 0;
-        let n = candidates.len();
+        let n = compact_faces.len();
         while i < n {
+            let k = compact_faces[i].key;
             let mut j = i + 1;
-            while j < n && candidates[j].0 == candidates[i].0 {
+            while j < n && compact_faces[j].key == k {
                 j += 1;
             }
             if j - i == 1 {
-                let (_, verts, cell_idx) = std::mem::replace(
-                    &mut candidates[i],
-                    (FaceKey::Small([0; 4], 0), FaceVerts::Inline([0; 4], 0), 0),
-                );
-                boundary_faces.push((cell_idx, verts));
+                boundary_compact.push((compact_faces[i].cell_idx, compact_faces[i].face_idx));
             }
             i = j;
         }
     }
-    drop(candidates);
-    boundary_faces.par_sort_unstable_by_key(|(cidx, _)| *cidx);
+    drop(compact_faces);
+    boundary_compact.par_sort_unstable_by_key(|&(cidx, _)| cidx);
+
+    let mut boundary_large: Vec<(usize, FaceVerts)> = Vec::new();
+    if !large_faces.is_empty() {
+        large_faces.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut i = 0;
+        let n = large_faces.len();
+        while i < n {
+            let mut j = i + 1;
+            while j < n && large_faces[j].0 == large_faces[i].0 {
+                j += 1;
+            }
+            if j - i == 1 {
+                let (_, verts, cell_idx) = std::mem::replace(
+                    &mut large_faces[i],
+                    (FaceKey::Small([0; 4], 0), FaceVerts::Inline([0; 4], 0), 0),
+                );
+                boundary_large.push((cell_idx, verts));
+            }
+            i = j;
+        }
+        boundary_large.par_sort_unstable_by_key(|(cidx, _)| *cidx);
+    }
+    drop(large_faces);
 
     let mut polys = paraviz_core::CellList::new();
-    let mut poly_cell_indices = Vec::with_capacity(boundary_faces.len());
+    let mut poly_cell_indices = Vec::with_capacity(boundary_compact.len() + boundary_large.len());
     let mut lines = Vec::new();
     let mut verts = Vec::new();
 
@@ -497,7 +572,20 @@ fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
     }
 
     // Emit boundary faces from 3D cells (count == 1) in deterministic cell order.
-    for (cidx, fverts) in boundary_faces {
+    for (cidx, face_idx) in boundary_compact {
+        let cell_idx = cidx as usize;
+        let ct = ug.cell_types[cell_idx];
+        let pts = ug.cell_points(cell_idx);
+        let faces = ct.faces(pts.len());
+        let f = &faces[face_idx as usize];
+        let mut buf = [0u32; 4];
+        for (k, &li) in f.iter().enumerate() {
+            buf[k] = pts[li];
+        }
+        polys.push(&buf[..f.len()]);
+        poly_cell_indices.push(cell_idx);
+    }
+    for (cidx, fverts) in boundary_large {
         polys.push(fverts.as_slice());
         poly_cell_indices.push(cidx);
     }

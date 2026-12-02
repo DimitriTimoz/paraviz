@@ -150,7 +150,7 @@ impl Quadric {
 
 #[derive(Clone, Copy)]
 struct HeapItem {
-    cost: f64,
+    cost: f32,
     u: u32,
     v: u32,
     ver_u: u32,
@@ -174,17 +174,17 @@ impl Ord for HeapItem {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn edge_cost(
     u: usize,
     v: usize,
     positions: &[[f32; 3]],
     quadrics: &[Quadric],
-) -> f64 {
+) -> f32 {
     let q = quadrics[u].add(&quadrics[v]);
     let p0 = Vec3::from_array(positions[u]).as_dvec3();
     let p1 = Vec3::from_array(positions[v]).as_dvec3();
-    q.optimal_position(p0, p1).1
+    q.optimal_position(p0, p1).1 as f32
 }
 
 fn decimate_polydata(poly: &PolyData, target_reduction: f32, preserve_boundaries: bool) -> PolyData {

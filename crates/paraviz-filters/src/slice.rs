@@ -282,19 +282,33 @@ fn slice_structured(
         let dy = sy * ny_d;
         let dz = sz * nz_d;
         let slack = (dx.abs() + dy.abs() + dz.abs()) * 1.001 + 1e-4;
-        let tets = cell_type.tetrahedra();
+        let plane = nx * ny;
+        let edge_strides = [1, nx, plane];
+        let edge = |i, j, k, axis, reverse| {
+            2 * (3 * (i + nx * j + plane * k) + axis) + usize::from(reverse)
+        };
+        let edge_offsets_u32 = [
+            edge(0, 0, 0, 0, false) as u32,
+            edge(1, 0, 0, 1, false) as u32,
+            edge(0, 1, 0, 0, true) as u32,
+            edge(0, 0, 0, 1, true) as u32,
+            edge(0, 0, 1, 0, false) as u32,
+            edge(1, 0, 1, 1, false) as u32,
+            edge(0, 1, 1, 0, true) as u32,
+            edge(0, 0, 1, 1, true) as u32,
+            edge(0, 0, 0, 2, false) as u32,
+            edge(1, 0, 0, 2, false) as u32,
+            edge(1, 1, 0, 2, false) as u32,
+            edge(0, 1, 0, 2, false) as u32,
+        ];
 
-        let slabs: Vec<Vec<EdgeTri>> = (0..cz)
+        let slabs: Vec<Vec<[u32; 3]>> = (0..cz)
             .into_par_iter()
             .map(|k| {
-                let mut local = Vec::new();
+                let mut triangles = Vec::new();
                 let dk = d_origin + k as f64 * dz;
-                let k_lo = dk.min(dk + dz);
-                let k_hi = dk.max(dk + dz);
-                // Quick plane-slab reject if dx == 0 && dy == 0 (already handled by axis_aligned)
                 for j in 0..cy {
                     let djk = dk + j as f64 * dy;
-                    // Min/max of d across the 4 (j, j+1) x (k, k+1) corners at i = 0
                     let c00 = djk;
                     let c01 = djk + dy;
                     let c10 = djk + dz;
@@ -308,7 +322,6 @@ fn slice_structured(
                         }
                         (0, cx)
                     } else {
-                        // Need [row_base_min + i*dx, row_base_max + i*dx] (and +dx) to straddle 0
                         let inv_dx = 1.0 / dx;
                         let (lo_t, hi_t) = if dx > 0.0 {
                             (
@@ -328,69 +341,141 @@ fn slice_structured(
                         }
                         (s, e)
                     };
-                    let _ = (k_lo, k_hi);
 
+                    let row = j * nx;
+                    let mut left = {
+                        let d00 = djk + i_start as f64 * dx;
+                        usize::from(d00 < 0.0)
+                            | (usize::from(d00 + dy < 0.0) << 3)
+                            | (usize::from(d00 + dz < 0.0) << 4)
+                            | (usize::from(d00 + dy + dz < 0.0) << 7)
+                    };
                     for i in i_start..i_end {
-                        let idx = |ii: usize, jj: usize, kk: usize| ii + nx * (jj + ny * kk);
-                        let c = [
-                            idx(i, j, k),
-                            idx(i + 1, j, k),
-                            idx(i, j + 1, k),
-                            idx(i + 1, j + 1, k),
-                            idx(i, j, k + 1),
-                            idx(i + 1, j, k + 1),
-                            idx(i, j + 1, k + 1),
-                            idx(i + 1, j + 1, k + 1),
-                        ];
-                        let c_pts = [
-                            img.point_coords(i, j, k),
-                            img.point_coords(i + 1, j, k),
-                            img.point_coords(i, j + 1, k),
-                            img.point_coords(i + 1, j + 1, k),
-                            img.point_coords(i, j, k + 1),
-                            img.point_coords(i + 1, j, k + 1),
-                            img.point_coords(i, j + 1, k + 1),
-                            img.point_coords(i + 1, j + 1, k + 1),
-                        ];
-                        let c_dists: [f64; 8] = std::array::from_fn(|m| {
-                            (Vec3::from_array(c_pts[m]) - origin).dot(normal) as f64
-                        });
-                        let mut mn = f64::INFINITY;
-                        let mut mx = f64::NEG_INFINITY;
-                        for &d in &c_dists {
-                            mn = mn.min(d);
-                            mx = mx.max(d);
-                        }
-                        if mn > 0.0 || mx < 0.0 {
+                        let d10 = djk + (i + 1) as f64 * dx;
+                        let right = usize::from(d10 < 0.0)
+                            | (usize::from(d10 + dy < 0.0) << 3)
+                            | (usize::from(d10 + dz < 0.0) << 4)
+                            | (usize::from(d10 + dy + dz < 0.0) << 7);
+                        let case = left | ((right & 0x11) << 1) | ((right & 0x88) >> 1);
+                        left = right;
+                        if case == 0 || case == 255 {
                             continue;
                         }
-                        for tet in &tets {
-                            let tv = [c[tet[0]], c[tet[1]], c[tet[2]], c[tet[3]]];
-                            let dv = [
-                                c_dists[tet[0]],
-                                c_dists[tet[1]],
-                                c_dists[tet[2]],
-                                c_dists[tet[3]],
-                            ];
-                            let t_pts = [
-                                c_pts[tet[0]],
-                                c_pts[tet[1]],
-                                c_pts[tet[2]],
-                                c_pts[tet[3]],
-                            ];
-                            contour_tetrahedron_pts(t_pts, tv, dv, 0.0, &mut local);
+                        let base = ((row + i) * 6) as u32;
+                        for tri in crate::contour::TRI_TABLE[case]
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .take_while(|tri| tri[0] >= 0)
+                        {
+                            triangles.push([
+                                base + edge_offsets_u32[tri[0] as usize],
+                                base + edge_offsets_u32[tri[1] as usize],
+                                base + edge_offsets_u32[tri[2] as usize],
+                            ]);
                         }
                     }
                 }
-                local
+                triangles
             })
             .collect();
-        let raw_tris: Vec<EdgeTri> = slabs.into_iter().flatten().collect();
-        let (pts, edges, tris) = deduplicate_edge_triangles(raw_tris, true);
-        let pdata = interpolate_field_data_edges(point_data, &edges);
-        let mut pd = PolyData::from_triangles(pts, tris);
-        pd.point_data = pdata;
-        return pd;
+
+        let triangle_count: usize = slabs.iter().map(Vec::len).sum();
+        if triangle_count == 0 {
+            return PolyData::new();
+        }
+        let mut out = PolyData::new();
+        out.polys.reserve_exact_triangles(triangle_count);
+        let est_verts = triangle_count / 2 + 64;
+        out.points.reserve(est_verts);
+        let mut edges = Vec::with_capacity(est_verts);
+        let plane_edges = plane * 3;
+        let mut lower = vec![u32::MAX; plane_edges];
+        let mut upper = vec![u32::MAX; plane_edges];
+
+        for (k, triangles) in slabs.into_iter().enumerate() {
+            let start = k * plane;
+            for triangle in triangles {
+                let mut indices = [0u32; 3];
+                for (index, edge_u32) in indices.iter_mut().zip(triangle) {
+                    let edge = edge_u32 as usize;
+                    let key = edge / 2;
+                    let slot = if key < plane_edges {
+                        &mut lower[key]
+                    } else {
+                        &mut upper[key - plane_edges]
+                    };
+                    if *slot != u32::MAX {
+                        *index = *slot;
+                        continue;
+                    }
+                    let cell_pt = key / 3;
+                    let axis = key % 3;
+                    let low = start + cell_pt;
+                    let high = low + edge_strides[axis];
+                    let k_low = k + usize::from(cell_pt >= plane);
+                    let rem = if cell_pt >= plane {
+                        cell_pt - plane
+                    } else {
+                        cell_pt
+                    };
+                    let j_low = rem / nx;
+                    let i_low = rem % nx;
+                    let d_low = d_origin + i_low as f64 * dx + j_low as f64 * dy + k_low as f64 * dz;
+                    let d_high = d_low + match axis {
+                        0 => dx,
+                        1 => dy,
+                        _ => dz,
+                    };
+                    let (a, b, da, db) = if edge.is_multiple_of(2) {
+                        (low, high, d_low, d_high)
+                    } else {
+                        (high, low, d_high, d_low)
+                    };
+                    let denom = db - da;
+                    let t = if denom.abs() < 1e-18 {
+                        0.5
+                    } else {
+                        (-da / denom).clamp(0.0, 1.0)
+                    };
+                    let p_low = [
+                        (ox + i_low as f64 * sx) as f32,
+                        (oy + j_low as f64 * sy) as f32,
+                        (oz + k_low as f64 * sz) as f32,
+                    ];
+                    let mut p_high = p_low;
+                    p_high[axis] = match axis {
+                        0 => (ox + (i_low + 1) as f64 * sx) as f32,
+                        1 => (oy + (j_low + 1) as f64 * sy) as f32,
+                        _ => (oz + (k_low + 1) as f64 * sz) as f32,
+                    };
+                    let (pa, pb) = if edge.is_multiple_of(2) {
+                        (p_low, p_high)
+                    } else {
+                        (p_high, p_low)
+                    };
+                    let tf = t as f32;
+                    let pos = [
+                        pa[0] + (pb[0] - pa[0]) * tf,
+                        pa[1] + (pb[1] - pa[1]) * tf,
+                        pa[2] + (pb[2] - pa[2]) * tf,
+                    ];
+                    let vid = out.points.len() as u32;
+                    *slot = vid;
+                    out.points.push(pos);
+                    edges.push((a, b, t));
+                    *index = vid;
+                }
+                if indices[0] != indices[1] && indices[1] != indices[2] && indices[2] != indices[0]
+                {
+                    out.polys.push_triangle(indices);
+                }
+            }
+            std::mem::swap(&mut lower, &mut upper);
+            upper.fill(u32::MAX);
+        }
+        out.point_data = interpolate_field_data_edges(point_data, &edges);
+        return out;
     }
 
     let dists = grid_signed_dists(points, origin, normal);
