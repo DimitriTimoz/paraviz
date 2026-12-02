@@ -170,6 +170,14 @@ let surface = ExtractSurface::new().apply(&DataSet::UnstructuredGrid(ug))?;
 # Ok::<(), paraviz::core::PipelineError>(())
 ```
 
+### Polygon storage in ParaViz 0.3
+
+`PolyData::polys` stores polygon connectivity in a compact `CellList`. For
+struct literals using an existing `Vec<Vec<u32>>`, use `polys: polygons.into()`
+to convert it. Iterating over `poly.polys` yields vertex index slices. Use
+`poly.polys.push_triangle([0, 1, 2])` to append a triangle and
+`poly.polys.push([0, 1, 2, 3])` to append a quad.
+
 ### Custom `Source` and `Filter` Implementations
 
 Implement `paraviz_core::Source`, `paraviz_core::Filter`, or `paraviz_core::MultiInputFilter` (all require `Send + Sync`) to plug custom generators or algorithms directly into `PipelineGraph` or `ParaViz::add_source` / `ParaViz::add_filter`.
