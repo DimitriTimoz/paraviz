@@ -208,16 +208,41 @@ impl ParaVizApp {
             let mut chosen_components: usize = 1;
 
             if let Some(ds) = &ds_opt {
+                let ds_ptr = Arc::as_ptr(ds) as usize;
                 match &style.color_by {
                     ColorBy::PointScalar { array, component } => {
-                        if let Some(a) = ds.point_data().and_then(|p| p.get(array)) {
-                            chosen_array_range = Some(a.range(*component));
+                        let key = (
+                            sel_id,
+                            ds_ptr,
+                            array.clone(),
+                            AttributeAssociation::Point,
+                            *component,
+                        );
+                        if let Some(&(range, nc)) = self.display_range_cache.get(&key) {
+                            chosen_array_range = Some(range);
+                            chosen_components = nc;
+                        } else if let Some(a) = ds.point_data().and_then(|p| p.get(array)) {
+                            let range = a.range(*component);
+                            self.display_range_cache.insert(key, (range, a.num_components));
+                            chosen_array_range = Some(range);
                             chosen_components = a.num_components;
                         }
                     }
                     ColorBy::CellScalar { array, component } => {
-                        if let Some(a) = ds.cell_data().and_then(|c| c.get(array)) {
-                            chosen_array_range = Some(a.range(*component));
+                        let key = (
+                            sel_id,
+                            ds_ptr,
+                            array.clone(),
+                            AttributeAssociation::Cell,
+                            *component,
+                        );
+                        if let Some(&(range, nc)) = self.display_range_cache.get(&key) {
+                            chosen_array_range = Some(range);
+                            chosen_components = nc;
+                        } else if let Some(a) = ds.cell_data().and_then(|c| c.get(array)) {
+                            let range = a.range(*component);
+                            self.display_range_cache.insert(key, (range, a.num_components));
+                            chosen_array_range = Some(range);
                             chosen_components = a.num_components;
                         }
                     }
@@ -583,6 +608,54 @@ impl ParaVizApp {
             });
         }
 
+        let ds_ptr = Arc::as_ptr(&ds) as usize;
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            self.info_summary_cache.entry((sel_id, ds_ptr))
+        {
+            let point_ranges = ds
+                .point_data()
+                .map(|fd| {
+                    fd.arrays()
+                        .iter()
+                        .map(|a| {
+                            (
+                                a.name.clone(),
+                                a.data.scalar_type().vtk_name(),
+                                a.num_components,
+                                a.range(None),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cell_ranges = ds
+                .cell_data()
+                .map(|fd| {
+                    fd.arrays()
+                        .iter()
+                        .map(|a| {
+                            (
+                                a.name.clone(),
+                                a.data.scalar_type().vtk_name(),
+                                a.num_components,
+                                a.range(None),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            e.insert(super::InfoSummaryCache {
+                memory_bytes: ds.memory_bytes(),
+                bounds: node.style.dataset_bounds(&ds),
+                surface_area: ds.as_poly_data().map(polydata_surface_area),
+                point_ranges,
+                cell_ranges,
+            });
+        }
+        let cached_mem = self.info_summary_cache[&(sel_id, ds_ptr)].memory_bytes;
+        let cached_bb = self.info_summary_cache[&(sel_id, ds_ptr)].bounds;
+        let cached_area = self.info_summary_cache[&(sel_id, ds_ptr)].surface_area;
+
         section_card(ui, self.theme, "Dataset Summary", |ui| {
             egui::Grid::new("info_summary_grid")
                 .num_columns(2)
@@ -601,12 +674,12 @@ impl ParaVizApp {
                     ui.monospace(format!("{}", ds.num_cells()));
                     ui.end_row();
                     ui.label(egui::RichText::new("Memory").color(pal.muted));
-                    ui.monospace(format_memory_bytes(ds.memory_bytes()));
+                    ui.monospace(format_memory_bytes(cached_mem));
                     ui.end_row();
                 });
         });
 
-        let bb = node.style.dataset_bounds(&ds);
+        let bb = cached_bb;
         if bb.is_valid() {
             let ext = bb.max - bb.min;
             section_card(ui, self.theme, "Spatial Bounds", |ui| {
@@ -617,8 +690,9 @@ impl ParaVizApp {
             });
         }
 
-        if let Some(pd) = ds.as_poly_data() {
-            let area = polydata_surface_area(pd);
+        if let Some(pd) = ds.as_poly_data()
+            && let Some(area) = cached_area
+        {
             section_card(ui, self.theme, "Mesh Topology & Area", |ui| {
                 egui::Grid::new("poly_topo_grid")
                     .num_columns(2)
@@ -637,37 +711,35 @@ impl ParaVizApp {
             });
         }
 
-        for (title, assoc, fd_opt) in [
-            ("Point Arrays", AttributeAssociation::Point, ds.point_data()),
-            ("Cell Arrays", AttributeAssociation::Cell, ds.cell_data()),
+        let cached_point_ranges = self.info_summary_cache[&(sel_id, ds_ptr)].point_ranges.clone();
+        let cached_cell_ranges = self.info_summary_cache[&(sel_id, ds_ptr)].cell_ranges.clone();
+
+        for (title, assoc, ranges) in [
+            ("Point Arrays", AttributeAssociation::Point, &cached_point_ranges),
+            ("Cell Arrays", AttributeAssociation::Cell, &cached_cell_ranges),
         ] {
-            if let Some(fd) = fd_opt
-                && !fd.is_empty()
-            {
-                section_card(ui, self.theme, &format!("{title} ({})", fd.len()), |ui| {
-                    for arr in fd.arrays() {
-                        let (mn, mx) = arr.range(None);
+            if !ranges.is_empty() {
+                section_card(ui, self.theme, &format!("{title} ({})", ranges.len()), |ui| {
+                    for (name, vtk_name, nc, (mn, mx)) in ranges {
                         ui.horizontal(|ui| {
-                            ui.strong(&arr.name);
+                            ui.strong(name);
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "({}, {}c)",
-                                    arr.data.scalar_type().vtk_name(),
-                                    arr.num_components
+                                    "({vtk_name}, {nc}c)",
                                 ))
                                 .size(11.0)
                                 .color(pal.muted),
                             );
                         });
                         ui.monospace(format!("  Range: [{mn:.4}, {mx:.4}]"));
-                        let key = (sel_id, arr.name.clone(), assoc);
+                        let key = (sel_id, name.clone(), assoc);
                         if let Some(stats) = self.info_stats_cache.get(&key) {
                             ui.monospace(format!(
                                 "  Mean: {:.4} | StdDev: {:.4}",
                                 stats.mean, stats.std_dev
                             ));
                         } else if ui.small_button("Compute Mean / StdDev").clicked()
-                            && let Ok(res) = compute_histogram(&ds, &arr.name, assoc, None, 16)
+                            && let Ok(res) = compute_histogram(&ds, name, assoc, None, 16)
                         {
                             self.info_stats_cache.insert(key, res);
                         }

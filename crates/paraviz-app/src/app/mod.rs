@@ -41,6 +41,42 @@ mod worker_queue;
 
 use drawer::{dataset_cell_center, dataset_element_scalar, dataset_point_at, export_spreadsheet_csv};
 
+type DisplayRangeCache =
+    HashMap<(NodeId, usize, String, AttributeAssociation, Option<usize>), ((f64, f64), usize)>;
+
+pub(super) struct InfoSummaryCache {
+    pub memory_bytes: usize,
+    pub bounds: BoundingBox,
+    pub surface_area: Option<f64>,
+    pub point_ranges: Vec<(String, &'static str, usize, (f64, f64))>,
+    pub cell_ranges: Vec<(String, &'static str, usize, (f64, f64))>,
+}
+
+fn history_states_shallow_eq(a: &HistoryState, b: &HistoryState) -> bool {
+    a.camera == b.camera
+        && a.settings == b.settings
+        && a.time == b.time
+        && a.temporal_probe == b.temporal_probe
+        && a.project_path_base == b.project_path_base
+        && a.nodes.len() == b.nodes.len()
+        && a.nodes.iter().zip(b.nodes.iter()).all(|(na, nb)| {
+            na.id == nb.id
+                && na.name == nb.name
+                && na.parent == nb.parent
+                && na.source == nb.source
+                && na.filter == nb.filter
+                && na.multi_filter == nb.multi_filter
+                && na.inputs == nb.inputs
+                && na.auto_styled == nb.auto_styled
+                && na.style == nb.style
+                && match (&na.custom_dataset, &nb.custom_dataset) {
+                    (Some(da), Some(db)) => Arc::ptr_eq(da, db),
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+}
+
 pub(crate) fn format_memory_bytes(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -426,6 +462,8 @@ pub struct ParaVizApp {
     camera_bookmarks: Vec<CameraBookmark>,
     info_stats_cache: HashMap<(NodeId, String, AttributeAssociation), HistogramResult>,
     volume_tf_hist_cache: HashMap<(NodeId, String, AttributeAssociation, Option<usize>), HistogramResult>,
+    display_range_cache: DisplayRangeCache,
+    info_summary_cache: HashMap<(NodeId, usize), InfoSummaryCache>,
 
     modal: Option<AppModal>,
     status_message: String,
@@ -585,6 +623,8 @@ impl ParaVizApp {
             camera_bookmarks: Vec::new(),
             info_stats_cache: HashMap::new(),
             volume_tf_hist_cache: HashMap::new(),
+            display_range_cache: HashMap::new(),
+            info_summary_cache: HashMap::new(),
             modal: None,
             status_message: "Ready".into(),
             error_message: None,
@@ -734,6 +774,10 @@ impl ParaVizApp {
             .retain(|(nid, _, _), _| !removed.contains(nid));
         self.volume_tf_hist_cache
             .retain(|(nid, _, _, _), _| !removed.contains(nid));
+        self.display_range_cache
+            .retain(|(nid, _, _, _, _), _| !removed.contains(nid));
+        self.info_summary_cache
+            .retain(|(nid, _), _| !removed.contains(nid));
         for pane in &mut self.panes {
             if let Some(set) = &mut pane.visible_nodes_override {
                 for r in &removed {
@@ -766,12 +810,18 @@ impl ParaVizApp {
     fn clear_stats_caches(&mut self) {
         self.info_stats_cache.clear();
         self.volume_tf_hist_cache.clear();
+        self.display_range_cache.clear();
+        self.info_summary_cache.clear();
     }
 
     fn clear_stats_caches_for_node(&mut self, node_id: NodeId) {
         self.info_stats_cache.retain(|(nid, _, _), _| *nid != node_id);
         self.volume_tf_hist_cache
             .retain(|(nid, _, _, _), _| *nid != node_id);
+        self.display_range_cache
+            .retain(|(nid, _, _, _, _), _| *nid != node_id);
+        self.info_summary_cache
+            .retain(|(nid, _), _| *nid != node_id);
     }
 
     fn focus_on_world_pos(&mut self, pos: [f32; 3]) {
@@ -2390,7 +2440,11 @@ impl ParaVizApp {
         if let Ok(snapshot) = self.history_snapshot() {
             self.last_undo_snapshot_at = Some(Instant::now());
             self.redo_stack.clear();
-            if self.undo_stack.last().is_some_and(|last| last == &snapshot) {
+            if self
+                .undo_stack
+                .last()
+                .is_some_and(|last| history_states_shallow_eq(last, &snapshot))
+            {
                 return;
             }
             self.undo_stack.push(snapshot);

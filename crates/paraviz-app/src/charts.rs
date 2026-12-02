@@ -19,6 +19,8 @@ pub struct ChartState {
     pub hist_component: Option<usize>,
     pub hist_bins: usize,
     pub csv_export_path: String,
+    pub(crate) cached_hist_key: Option<(usize, String, AttributeAssociation, Option<usize>, usize)>,
+    pub(crate) cached_hist: Option<HistogramResult>,
 }
 
 impl Default for ChartState {
@@ -33,6 +35,8 @@ impl Default for ChartState {
             hist_component: None,
             hist_bins: 24,
             csv_export_path: "chart_export.csv".into(),
+            cached_hist_key: None,
+            cached_hist: None,
         }
     }
 }
@@ -200,13 +204,39 @@ pub fn draw_chart_tab(
                 ui.weak("No scalar array selected for histogram.");
                 return feedback;
             }
-            match compute_histogram(
-                ds,
-                &state.hist_array_name,
-                state.hist_association,
-                state.hist_component,
-                state.hist_bins,
-            ) {
+            let ds_ptr = ds as *const DataSet as usize;
+            let cache_hit = state.cached_hist_key.as_ref().is_some_and(|k| {
+                k.0 == ds_ptr
+                    && k.1 == state.hist_array_name
+                    && k.2 == state.hist_association
+                    && k.3 == state.hist_component
+                    && k.4 == state.hist_bins
+            });
+            let hist_res = if cache_hit {
+                Ok(state.cached_hist.as_ref().unwrap())
+            } else {
+                match compute_histogram(
+                    ds,
+                    &state.hist_array_name,
+                    state.hist_association,
+                    state.hist_component,
+                    state.hist_bins,
+                ) {
+                    Ok(hist) => {
+                        state.cached_hist_key = Some((
+                            ds_ptr,
+                            state.hist_array_name.clone(),
+                            state.hist_association,
+                            state.hist_component,
+                            state.hist_bins,
+                        ));
+                        state.cached_hist = Some(hist);
+                        Ok(state.cached_hist.as_ref().unwrap())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match hist_res {
                 Ok(hist) => {
                     let pal = palette(theme);
                     let total: usize = hist.counts.iter().sum();
@@ -241,7 +271,7 @@ pub fn draw_chart_tab(
                         }
                     });
                     ui.add_space(3.0);
-                    paint_histogram_chart(ui, &hist, theme);
+                    paint_histogram_chart(ui, hist, theme);
                 }
                 Err(e) => {
                     ui.colored_label(
