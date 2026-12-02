@@ -2754,6 +2754,7 @@ dependencies = [
 name = "paraviz-core"
 version = "0.2.11"
 dependencies = [
+ "bytemuck",
  "glam",
  "rayon",
  "rustc-hash 2.1.3",

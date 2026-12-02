@@ -164,7 +164,7 @@ impl ConnectivityFilter {
             .iter()
             .map(std::slice::from_ref)
             .chain(pd.lines.iter().map(Vec::as_slice))
-            .chain(pd.polys.iter().map(Vec::as_slice))
+            .chain(pd.polys.iter())
             .chain(pd.strips.iter().map(Vec::as_slice));
 
         let (point_regions, num_regions) = assign_point_regions(n_pts, all_cells);
@@ -202,7 +202,7 @@ impl ConnectivityFilter {
         let target = find_largest_region(num_regions, &point_regions, &cell_regions);
         let mut verts = Vec::new();
         let mut lines = Vec::new();
-        let mut polys = Vec::new();
+        let mut polys = paraviz_core::CellList::new();
         let mut strips = Vec::new();
         let mut kept_cells = Vec::new();
         let mut cidx = 0usize;
@@ -223,7 +223,7 @@ impl ConnectivityFilter {
         }
         for poly in &pd.polys {
             if cell_regions[cidx] == target {
-                polys.push(poly.clone());
+                polys.push(poly);
                 kept_cells.push(cidx);
             }
             cidx += 1;

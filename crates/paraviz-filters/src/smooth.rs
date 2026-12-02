@@ -1,7 +1,7 @@
 //! Surface mesh smoothing filter (`SmoothFilter`) supporting Laplacian and
 //! Taubin non-shrinking smoothing on `PolyData`.
 
-use crate::util::{canonical_edge_key, FxHashMap, FxHashSet};
+use crate::util::canonical_edge_key;
 use glam::Vec3;
 use paraviz_core::{DataSet, Filter, MultiBlockDataSet, PipelineError, PolyData};
 use rayon::prelude::*;
@@ -76,23 +76,19 @@ impl SmoothFilter {
             return pd.clone();
         }
 
-        // Build adjacency list and detect boundary vertices from polygons/strips.
-        let mut neighbors: Vec<FxHashSet<usize>> = vec![FxHashSet::default(); n];
-        let mut edge_counts: FxHashMap<u64, usize> = FxHashMap::default();
-
+        // Collect all undirected edge keys into one flat buffer, sort, and deduplicate.
+        let est_edges = pd.polys.connectivity().len() + pd.strips.iter().map(Vec::len).sum::<usize>();
+        let mut edge_keys: Vec<u64> = Vec::with_capacity(est_edges);
         let mut add_poly_edges = |poly: &[u32]| {
-            if poly.len() < 2 {
+            let m = poly.len();
+            if m < 2 {
                 return;
             }
-            for k in 0..poly.len() {
-                let a = poly[k] as usize;
-                let b = poly[(k + 1) % poly.len()] as usize;
-                if a < n && b < n && a != b {
-                    neighbors[a].insert(b);
-                    neighbors[b].insert(a);
-                    *edge_counts
-                        .entry(canonical_edge_key(a as u32, b as u32))
-                        .or_insert(0) += 1;
+            for k in 0..m {
+                let a = poly[k];
+                let b = poly[(k + 1) % m];
+                if (a as usize) < n && (b as usize) < n && a != b {
+                    edge_keys.push(canonical_edge_key(a, b));
                 }
             }
         };
@@ -105,41 +101,68 @@ impl SmoothFilter {
                 add_poly_edges(&[strip[k], strip[k + 1], strip[k + 2]]);
             }
         }
-        if pd.polys.is_empty() && pd.strips.is_empty() {
+        let has_surface_cells = !pd.polys.is_empty() || !pd.strips.is_empty();
+        if !has_surface_cells {
             for line in &pd.lines {
                 for w in line.windows(2) {
-                    let a = w[0] as usize;
-                    let b = w[1] as usize;
-                    if a < n && b < n && a != b {
-                        neighbors[a].insert(b);
-                        neighbors[b].insert(a);
+                    let a = w[0];
+                    let b = w[1];
+                    if (a as usize) < n && (b as usize) < n && a != b {
+                        edge_keys.push(canonical_edge_key(a, b));
                     }
                 }
             }
         }
 
+        edge_keys.par_sort_unstable();
+
+        // Single pass over sorted edge keys: count unique edges per vertex and flag boundary vertices.
         let mut is_boundary = vec![false; n];
-        if self.preserve_boundary {
-            for (&key, &count) in &edge_counts {
-                if count == 1 {
-                    let a = (key >> 32) as usize;
-                    let b = (key & 0xFFFF_FFFF) as usize;
-                    if a < n {
-                        is_boundary[a] = true;
-                    }
-                    if b < n {
-                        is_boundary[b] = true;
-                    }
-                }
+        let mut degree = vec![0u32; n];
+        let mut unique_edges: Vec<(u32, u32)> = Vec::with_capacity(edge_keys.len());
+        let mut idx = 0;
+        while idx < edge_keys.len() {
+            let key = edge_keys[idx];
+            let start = idx;
+            while idx < edge_keys.len() && edge_keys[idx] == key {
+                idx += 1;
             }
+            let count = idx - start;
+            let a = (key >> 32) as u32;
+            let b = (key & 0xFFFF_FFFF) as u32;
+            if self.preserve_boundary && has_surface_cells && count == 1 {
+                is_boundary[a as usize] = true;
+                is_boundary[b as usize] = true;
+            }
+            degree[a as usize] += 1;
+            degree[b as usize] += 1;
+            unique_edges.push((a, b));
         }
+        drop(edge_keys);
 
-        let adj: Vec<Vec<usize>> = neighbors
-            .into_iter()
-            .map(|set| set.into_iter().collect())
-            .collect();
+        // Build flat CSR adjacency list.
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0u32);
+        let mut total_adj = 0u32;
+        for &d in &degree {
+            total_adj += d;
+            offsets.push(total_adj);
+        }
+        let mut cursor = offsets[..n].to_vec();
+        let mut adj = vec![0u32; total_adj as usize];
+        for (a, b) in unique_edges {
+            let ca = &mut cursor[a as usize];
+            adj[*ca as usize] = b;
+            *ca += 1;
+            let cb = &mut cursor[b as usize];
+            adj[*cb as usize] = a;
+            *cb += 1;
+        }
+        drop(degree);
+        drop(cursor);
 
         let mut pts = pd.points.clone();
+        let mut next_pts = vec![[0.0f32; 3]; n];
         let lambda = self.relaxation_factor.clamp(0.01, 0.99);
         let mu = {
             let denom = self.pass_band * lambda - 1.0;
@@ -150,34 +173,37 @@ impl SmoothFilter {
             }
         };
 
-        let laplacian_step = |cur: &[[f32; 3]], factor: f32| -> Vec<[f32; 3]> {
-            (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    if is_boundary[i] || adj[i].is_empty() {
-                        return cur[i];
-                    }
-                    let pi = Vec3::from_array(cur[i]);
-                    let mut avg = Vec3::ZERO;
-                    for &nb in &adj[i] {
-                        avg += Vec3::from_array(cur[nb]);
-                    }
-                    avg /= adj[i].len() as f32;
-                    (pi + (avg - pi) * factor).to_array()
-                })
-                .collect()
+        let laplacian_step = |cur: &[[f32; 3]], next: &mut [[f32; 3]], factor: f32| {
+            next.par_iter_mut().enumerate().for_each(|(i, out)| {
+                let start = offsets[i] as usize;
+                let end = offsets[i + 1] as usize;
+                if is_boundary[i] || start == end {
+                    *out = cur[i];
+                    return;
+                }
+                let pi = Vec3::from_array(cur[i]);
+                let mut avg = Vec3::ZERO;
+                for &nb in &adj[start..end] {
+                    avg += Vec3::from_array(cur[nb as usize]);
+                }
+                avg /= (end - start) as f32;
+                *out = (pi + (avg - pi) * factor).to_array();
+            });
         };
 
         match self.method {
             SmoothingMethod::Laplacian => {
                 for _ in 0..self.iterations {
-                    pts = laplacian_step(&pts, lambda);
+                    laplacian_step(&pts, &mut next_pts, lambda);
+                    std::mem::swap(&mut pts, &mut next_pts);
                 }
             }
             SmoothingMethod::Taubin => {
                 for _ in 0..self.iterations {
-                    pts = laplacian_step(&pts, lambda);
-                    pts = laplacian_step(&pts, mu);
+                    laplacian_step(&pts, &mut next_pts, lambda);
+                    std::mem::swap(&mut pts, &mut next_pts);
+                    laplacian_step(&pts, &mut next_pts, mu);
+                    std::mem::swap(&mut pts, &mut next_pts);
                 }
             }
         }

@@ -154,7 +154,7 @@ pub fn read_off_str(text: impl AsRef<str>) -> Result<PolyData> {
 
     let mut poly = PolyData::new();
     poly.points = points;
-    poly.polys = polys;
+    poly.polys = polys.into();
     if has_normal {
         let flat: Vec<f32> = normals.into_iter().flat_map(|n| n.into_iter()).collect();
         poly.point_data

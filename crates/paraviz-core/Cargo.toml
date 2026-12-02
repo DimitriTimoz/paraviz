@@ -13,6 +13,7 @@ readme = "../../README.md"
 description = "Core VTK-inspired scientific data model, colormaps, transfer functions, and demand-driven pipeline for ParaViz"
 
 [dependencies]
+bytemuck.workspace = true
 glam.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true

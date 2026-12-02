@@ -187,7 +187,7 @@ impl CleanPolyDataFilter {
             points: new_points,
             verts,
             lines,
-            polys,
+            polys: polys.into(),
             strips,
             point_data,
             cell_data,

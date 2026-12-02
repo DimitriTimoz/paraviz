@@ -1068,9 +1068,27 @@ impl PyDatasetSnapshot {
         }
         let (offsets, conn, types): (Vec<u32>, Vec<u32>, Vec<u8>) = match self.dataset() {
             DataSet::PolyData(d) => {
-                let mut offsets = Vec::new();
-                let mut conn = Vec::new();
-                let mut types = Vec::new();
+                if d.verts.is_empty()
+                    && d.lines.is_empty()
+                    && d.strips.is_empty()
+                    && let Some((stride, poly_conn)) = d.polys.as_uniform()
+                    && stride > 0
+                {
+                    let n_polys = poly_conn.len() / stride;
+                    let mut offsets = Vec::with_capacity(n_polys + 1);
+                    for i in 0..=n_polys {
+                        offsets.push((i * stride) as u32);
+                    }
+                    let types = vec![7u8; n_polys];
+                    return Ok((
+                        PyBytes::new(py, bytemuck::cast_slice(&offsets)),
+                        PyBytes::new(py, bytemuck::cast_slice(poly_conn)),
+                        PyBytes::new(py, &types),
+                    ));
+                }
+                let mut offsets = Vec::with_capacity(d.num_cells() + 1);
+                let mut conn = Vec::with_capacity(d.verts.len() + d.polys.connectivity().len());
+                let mut types = Vec::with_capacity(d.num_cells());
                 let mut push = |cell: &[u32], ty: u8| {
                     offsets.push(conn.len() as u32);
                     conn.extend_from_slice(cell);

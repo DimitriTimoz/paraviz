@@ -108,7 +108,7 @@ impl TriangulateFilter {
             points: pd.points.clone(),
             verts,
             lines,
-            polys,
+            polys: polys.into(),
             strips: Vec::new(),
             point_data: pd.point_data.clone(),
             cell_data,

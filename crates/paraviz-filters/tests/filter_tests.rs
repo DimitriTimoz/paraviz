@@ -822,7 +822,7 @@ fn make_unit_cube_polydata() -> PolyData {
     ];
     PolyData {
         points,
-        polys,
+        polys: polys.into(),
         ..Default::default()
     }
 }
@@ -1298,7 +1298,7 @@ fn test_triangulate_extract_edges_and_clean_polydata() {
         [2.0, 0.5, 0.0],
         [0.0, 0.0, 0.0], // duplicate of point 0
     ];
-    pd.polys = vec![vec![0, 1, 2, 3], vec![1, 4, 2]];
+    pd.polys = vec![vec![0, 1, 2, 3], vec![1, 4, 2]].into();
     pd.cell_data
         .set_scalars(DataArray::scalars_f32("cid", vec![10.0, 20.0]));
 

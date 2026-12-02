@@ -42,7 +42,7 @@ pub fn read_openfoam(path: impl AsRef<Path>) -> Result<DataSet> {
 
     let mut poly = PolyData {
         points,
-        polys: faces,
+        polys: faces.into(),
         ..Default::default()
     };
     poly.compute_normals();

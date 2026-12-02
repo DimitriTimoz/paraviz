@@ -6,7 +6,7 @@ use std::fs;
 fn html_viewer_escapes_script_breakout_in_title() {
     let mut poly = PolyData::new();
     poly.points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-    poly.polys = vec![vec![0, 1, 2]];
+    poly.polys = vec![vec![0, 1, 2]].into();
 
     let evil_title = "</script><script>alert('xss')</script>";
     let html = encode_html_viewer(&poly, evil_title, None, None);
@@ -226,7 +226,7 @@ fn html_viewer_ab_single_file_slider_common_legend_and_escaping() {
             [1.0, 0.0, z],
             [0.0, 1.0, z],
         ];
-        poly.polys = vec![vec![0, 1, 2]];
+        poly.polys = vec![vec![0, 1, 2]].into();
         poly.point_data
             .set_scalars(DataArray::scalars_f32("s", vec![s0, s0 + 1.0, s0 + 2.0]));
         poly
@@ -278,7 +278,7 @@ fn html_viewer_ab_without_colormap_has_no_legend_but_keeps_slider() {
     let mk = |z: f32| {
         let mut poly = PolyData::new();
         poly.points = vec![[0.0, 0.0, z], [1.0, 0.0, z], [0.0, 1.0, z]];
-        poly.polys = vec![vec![0, 1, 2]];
+        poly.polys = vec![vec![0, 1, 2]].into();
         poly
     };
     let html = encode_html_viewer_ab(&mk(0.0), "a", &mk(1.0), "b", "t", None, None);

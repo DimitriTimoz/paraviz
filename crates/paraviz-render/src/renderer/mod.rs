@@ -708,10 +708,11 @@ impl WebGpuRenderer {
     ) -> Result<(), RenderError> {
         let rgba = self.render_to_rgba(scene, width, height)?;
         let file = File::create(path)?;
-        let writer = BufWriter::new(file);
+        let writer = BufWriter::with_capacity(256 * 1024, file);
         let mut encoder = png::Encoder::new(writer, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
         let mut png_writer = encoder.write_header()?;
         png_writer.write_image_data(&rgba)?;
         Ok(())

@@ -645,9 +645,7 @@ fn read_pvtp(
         merged
             .strips
             .extend(p.strips.iter().map(|c| c.iter().map(|&v| v + base).collect()));
-        merged
-            .polys
-            .extend(p.polys.iter().map(|c| c.iter().map(|&v| v + base).collect()));
+        merged.polys.extend_with_offset(&p.polys, base);
     }
 
     let pt_fields: Vec<&FieldData> = polys.iter().map(|p| &p.point_data).collect();
@@ -1398,25 +1396,32 @@ fn decode_data_array(
 /// Decodes VTK inline base64 text, handling both a single continuous base64 stream and
 /// concatenated base64 chunks (where `=` padding appears mid-stream between header and payload).
 fn decode_vtk_base64_stream(text: &str) -> Result<Vec<u8>> {
-    let cleaned: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if cleaned.is_empty() {
+    let raw = text.as_bytes();
+    let cleaned_buf;
+    let bytes: &[u8] = if raw.iter().any(u8::is_ascii_whitespace) {
+        let mut buf = Vec::with_capacity(raw.len());
+        buf.extend(raw.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+        cleaned_buf = buf;
+        &cleaned_buf
+    } else {
+        raw
+    };
+    if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    let bytes = cleaned.as_bytes();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3 + 4);
     let mut start = 0usize;
     let mut i = 0usize;
     while i + 4 <= bytes.len() {
         let quad = &bytes[i..i + 4];
         if quad.contains(&b'=') {
-            let chunk = &cleaned[start..i + 4];
-            out.extend_from_slice(&BASE64.decode(chunk)?);
+            BASE64.decode_vec(&bytes[start..i + 4], &mut out)?;
             start = i + 4;
         }
         i += 4;
     }
     if start < bytes.len() {
-        out.extend_from_slice(&BASE64.decode(&cleaned[start..])?);
+        BASE64.decode_vec(&bytes[start..], &mut out)?;
     }
     Ok(out)
 }

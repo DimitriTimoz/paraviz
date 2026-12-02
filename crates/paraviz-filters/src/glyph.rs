@@ -196,7 +196,7 @@ impl Filter for GlyphFilter {
 
         Ok(DataSet::PolyData(PolyData {
             points: out_points,
-            polys: out_polys,
+            polys: out_polys.into(),
             point_data: out_pdata,
             ..Default::default()
         }))

@@ -211,15 +211,16 @@ fn axis_aligned_slice(
             src_indices.push(i + nx * (j + ny * k));
         }
     }
-    let mut polys = Vec::with_capacity((u - 1) * (v - 1) * 2);
+    let mut polys = paraviz_core::CellList::new();
+    polys.reserve_exact_triangles((u - 1) * (v - 1) * 2);
     for vv in 0..v.saturating_sub(1) {
         for uu in 0..u.saturating_sub(1) {
             let a = (vv * u + uu) as u32;
             let b = (vv * u + uu + 1) as u32;
             let c = ((vv + 1) * u + uu + 1) as u32;
             let d = ((vv + 1) * u + uu) as u32;
-            polys.push(vec![a, b, c]);
-            polys.push(vec![a, c, d]);
+            polys.push_triangle([a, b, c]);
+            polys.push_triangle([a, c, d]);
         }
     }
     let pdata = if point_data.is_empty() {
@@ -258,10 +259,141 @@ fn slice_structured(
     {
         return pd;
     }
-    let dists = grid_signed_dists(points, origin, normal);
     let cx = nx - 1;
     let cy = ny - 1;
     let cz = nz - 1;
+
+    if !crinkle
+        && let GridPoints::Image(img) = points
+    {
+        let ox = img.origin[0];
+        let oy = img.origin[1];
+        let oz = img.origin[2];
+        let sx = img.spacing[0];
+        let sy = img.spacing[1];
+        let sz = img.spacing[2];
+        let nx_d = normal.x as f64;
+        let ny_d = normal.y as f64;
+        let nz_d = normal.z as f64;
+        let d_origin = (ox - origin.x as f64) * nx_d
+            + (oy - origin.y as f64) * ny_d
+            + (oz - origin.z as f64) * nz_d;
+        let dx = sx * nx_d;
+        let dy = sy * ny_d;
+        let dz = sz * nz_d;
+        let slack = (dx.abs() + dy.abs() + dz.abs()) * 1.001 + 1e-4;
+        let tets = cell_type.tetrahedra();
+
+        let slabs: Vec<Vec<EdgeTri>> = (0..cz)
+            .into_par_iter()
+            .map(|k| {
+                let mut local = Vec::new();
+                let dk = d_origin + k as f64 * dz;
+                let k_lo = dk.min(dk + dz);
+                let k_hi = dk.max(dk + dz);
+                // Quick plane-slab reject if dx == 0 && dy == 0 (already handled by axis_aligned)
+                for j in 0..cy {
+                    let djk = dk + j as f64 * dy;
+                    // Min/max of d across the 4 (j, j+1) x (k, k+1) corners at i = 0
+                    let c00 = djk;
+                    let c01 = djk + dy;
+                    let c10 = djk + dz;
+                    let c11 = djk + dy + dz;
+                    let row_base_min = c00.min(c01).min(c10).min(c11);
+                    let row_base_max = c00.max(c01).max(c10).max(c11);
+
+                    let (i_start, i_end) = if dx.abs() < 1e-15 {
+                        if row_base_max + slack < 0.0 || row_base_min - slack > 0.0 {
+                            continue;
+                        }
+                        (0, cx)
+                    } else {
+                        // Need [row_base_min + i*dx, row_base_max + i*dx] (and +dx) to straddle 0
+                        let inv_dx = 1.0 / dx;
+                        let (lo_t, hi_t) = if dx > 0.0 {
+                            (
+                                (-row_base_max - slack - dx) * inv_dx,
+                                (-row_base_min + slack) * inv_dx,
+                            )
+                        } else {
+                            (
+                                (-row_base_min + slack - dx) * inv_dx,
+                                (-row_base_max - slack) * inv_dx,
+                            )
+                        };
+                        let s = (lo_t.floor() as isize).max(0) as usize;
+                        let e = ((hi_t.ceil() as isize) + 1).min(cx as isize).max(0) as usize;
+                        if s >= e {
+                            continue;
+                        }
+                        (s, e)
+                    };
+                    let _ = (k_lo, k_hi);
+
+                    for i in i_start..i_end {
+                        let idx = |ii: usize, jj: usize, kk: usize| ii + nx * (jj + ny * kk);
+                        let c = [
+                            idx(i, j, k),
+                            idx(i + 1, j, k),
+                            idx(i, j + 1, k),
+                            idx(i + 1, j + 1, k),
+                            idx(i, j, k + 1),
+                            idx(i + 1, j, k + 1),
+                            idx(i, j + 1, k + 1),
+                            idx(i + 1, j + 1, k + 1),
+                        ];
+                        let c_pts = [
+                            img.point_coords(i, j, k),
+                            img.point_coords(i + 1, j, k),
+                            img.point_coords(i, j + 1, k),
+                            img.point_coords(i + 1, j + 1, k),
+                            img.point_coords(i, j, k + 1),
+                            img.point_coords(i + 1, j, k + 1),
+                            img.point_coords(i, j + 1, k + 1),
+                            img.point_coords(i + 1, j + 1, k + 1),
+                        ];
+                        let c_dists: [f64; 8] = std::array::from_fn(|m| {
+                            (Vec3::from_array(c_pts[m]) - origin).dot(normal) as f64
+                        });
+                        let mut mn = f64::INFINITY;
+                        let mut mx = f64::NEG_INFINITY;
+                        for &d in &c_dists {
+                            mn = mn.min(d);
+                            mx = mx.max(d);
+                        }
+                        if mn > 0.0 || mx < 0.0 {
+                            continue;
+                        }
+                        for tet in &tets {
+                            let tv = [c[tet[0]], c[tet[1]], c[tet[2]], c[tet[3]]];
+                            let dv = [
+                                c_dists[tet[0]],
+                                c_dists[tet[1]],
+                                c_dists[tet[2]],
+                                c_dists[tet[3]],
+                            ];
+                            let t_pts = [
+                                c_pts[tet[0]],
+                                c_pts[tet[1]],
+                                c_pts[tet[2]],
+                                c_pts[tet[3]],
+                            ];
+                            contour_tetrahedron_pts(t_pts, tv, dv, 0.0, &mut local);
+                        }
+                    }
+                }
+                local
+            })
+            .collect();
+        let raw_tris: Vec<EdgeTri> = slabs.into_iter().flatten().collect();
+        let (pts, edges, tris) = deduplicate_edge_triangles(raw_tris, true);
+        let pdata = interpolate_field_data_edges(point_data, &edges);
+        let mut pd = PolyData::from_triangles(pts, tris);
+        pd.point_data = pdata;
+        return pd;
+    }
+
+    let dists = grid_signed_dists(points, origin, normal);
     let total_cells = cx * cy * cz;
 
     let corner_indices = |i: usize, j: usize, k: usize| -> [usize; 8] {
@@ -367,7 +499,7 @@ fn slice_structured(
         };
         let mut pd = PolyData {
             points: out_points,
-            polys,
+            polys: polys.into(),
             point_data: pdata,
             cell_data: cdata,
             ..Default::default()
@@ -426,7 +558,7 @@ fn slice_unstructured(ug: &UnstructuredGrid, origin: Vec3, normal: Vec3, crinkle
     let dists = signed_dists(&ug.points, origin, normal);
 
     if crinkle {
-        let mut polys = Vec::new();
+        let mut polys = paraviz_core::CellList::new();
         let mut lines = Vec::new();
         let mut cell_ids = Vec::new();
         for cell_idx in 0..n_cells {
@@ -442,7 +574,8 @@ fn slice_unstructured(ug: &UnstructuredGrid, origin: Vec3, normal: Vec3, crinkle
             if mn <= 0.0 && mx >= 0.0 {
                 if ct.dimension() >= 2 {
                     for f in ct.faces(pts.len()) {
-                        polys.push(f.into_iter().map(|li| pts[li]).collect());
+                        let face: Vec<u32> = f.into_iter().map(|li| pts[li]).collect();
+                        polys.push(face);
                         cell_ids.push(cell_idx);
                     }
                 } else if ct.dimension() == 1 && pts.len() >= 2 {
@@ -510,12 +643,12 @@ fn slice_polydata(pd: &PolyData, origin: Vec3, normal: Vec3, crinkle: bool) -> P
                 mx = mx.max(d);
             }
             if mn <= 0.0 && mx >= 0.0 {
-                polys.push(poly.clone());
+                polys.push(poly);
             }
         }
         return compact_polydata_points(PolyData {
             points: pd.points.clone(),
-            polys,
+            polys: polys.into(),
             point_data: pd.point_data.clone(),
             ..Default::default()
         });

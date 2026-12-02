@@ -96,14 +96,14 @@ fn shrink_cell_vertices(
 fn shrink_polydata(pd: &PolyData, factor: f32) -> PolyData {
     let total_refs = pd.verts.len()
         + pd.lines.iter().map(Vec::len).sum::<usize>()
-        + pd.polys.iter().map(Vec::len).sum::<usize>()
+        + pd.polys.connectivity().len()
         + pd.strips.iter().map(Vec::len).sum::<usize>();
 
     let mut out_points = Vec::with_capacity(total_refs);
     let mut old_point_indices = Vec::with_capacity(total_refs);
     let mut verts = Vec::with_capacity(pd.verts.len());
     let mut lines = Vec::with_capacity(pd.lines.len());
-    let mut polys = Vec::with_capacity(pd.polys.len());
+    let mut polys = paraviz_core::CellList::new();
     let mut strips = Vec::with_capacity(pd.strips.len());
 
     for &v in &pd.verts {

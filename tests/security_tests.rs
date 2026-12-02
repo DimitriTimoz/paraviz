@@ -7,7 +7,7 @@ fn polydata_out_of_bounds_indices_do_not_panic() {
     let mut poly = PolyData::new();
     poly.points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
     // Index 99 is out of bounds
-    poly.polys = vec![vec![0, 1, 99], vec![0, 1, 2, 99]];
+    poly.polys = vec![vec![0, 1, 99], vec![0, 1, 2, 99]].into();
     poly.strips = vec![vec![0, 1, 99]];
 
     poly.compute_normals();

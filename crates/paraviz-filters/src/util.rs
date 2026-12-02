@@ -394,7 +394,7 @@ pub(crate) fn merge_polydata_refs(parts: &[&PolyData]) -> PolyData {
     let mut points = Vec::with_capacity(total_points);
     let mut verts = Vec::new();
     let mut lines = Vec::new();
-    let mut polys = Vec::new();
+    let mut polys = paraviz_core::CellList::new();
     let mut strips = Vec::new();
 
     for part in parts {
@@ -406,9 +406,7 @@ pub(crate) fn merge_polydata_refs(parts: &[&PolyData]) -> PolyData {
         for line in &part.lines {
             lines.push(line.iter().map(|&v| v + offset).collect());
         }
-        for poly in &part.polys {
-            polys.push(poly.iter().map(|&v| v + offset).collect());
-        }
+        polys.extend_with_offset(&part.polys, offset);
         for strip in &part.strips {
             strips.push(strip.iter().map(|&v| v + offset).collect());
         }
@@ -883,10 +881,8 @@ pub(crate) fn compact_polydata_points(mut pd: PolyData) -> PolyData {
             *v = remap[*v as usize];
         }
     }
-    for poly in &mut pd.polys {
-        for v in poly {
-            *v = remap[*v as usize];
-        }
+    for v in pd.polys.connectivity_mut() {
+        *v = remap[*v as usize];
     }
     for strip in &mut pd.strips {
         for v in strip {

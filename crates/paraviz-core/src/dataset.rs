@@ -5,7 +5,10 @@ use crate::array::DataArray;
 use crate::cell::CellType;
 use crate::field::FieldData;
 use glam::Vec3;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::iter::FusedIterator;
+use std::ops::Index;
 
 /// Axis-aligned 3D bounding box.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -36,6 +39,21 @@ impl BoundingBox {
     pub fn from_points(points: &[[f32; 3]]) -> Self {
         if points.is_empty() {
             return Self::new(Vec3::ZERO, Vec3::ZERO);
+        }
+        if points.len() >= 65_536 {
+            return points
+                .par_chunks(4096)
+                .map(|chunk| {
+                    let mut bb = Self::EMPTY;
+                    for &p in chunk {
+                        bb.expand_point(Vec3::from_array(p));
+                    }
+                    bb
+                })
+                .reduce(|| Self::EMPTY, |mut a, b| {
+                    a.union(b);
+                    a
+                });
         }
         let mut bb = Self::EMPTY;
         for &p in points {
@@ -93,6 +111,421 @@ impl BoundingBox {
     }
 }
 
+/// Compact flat storage for variable-length or uniform-stride cells (e.g. polygons).
+///
+/// Stores all vertex indices in a single contiguous `Vec<u32>` buffer with zero per-cell heap
+/// allocations. When all cells have the same vertex count (such as pure triangle meshes),
+/// `offsets` is omitted entirely.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellList {
+    offsets: Vec<u32>,
+    connectivity: Vec<u32>,
+    uniform_stride: u32,
+}
+
+impl CellList {
+    /// Creates an empty `CellList`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a `CellList` from a flat list of triangles without per-triangle allocations.
+    pub fn from_triangles(triangles: Vec<[u32; 3]>) -> Self {
+        let mut connectivity = Vec::with_capacity(triangles.len() * 3);
+        connectivity.extend_from_slice(bytemuck::cast_slice(&triangles));
+        Self {
+            offsets: Vec::new(),
+            connectivity,
+            uniform_stride: 3,
+        }
+    }
+
+    /// Number of cells.
+    #[inline]
+    pub fn len(&self) -> usize {
+        if !self.offsets.is_empty() {
+            self.offsets.len() - 1
+        } else if self.uniform_stride > 0 {
+            self.connectivity.len() / self.uniform_stride as usize
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` if there are no cells.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Removes all cells while retaining allocated capacity.
+    pub fn clear(&mut self) {
+        self.offsets.clear();
+        self.connectivity.clear();
+        self.uniform_stride = 0;
+    }
+
+    /// Reserves capacity for at least `additional` triangle cells (3 indices per cell).
+    pub fn reserve_triangles(&mut self, additional: usize) {
+        self.connectivity.reserve(additional * 3);
+    }
+
+    /// Reserves exact capacity for `additional` triangle cells (3 indices per cell).
+    pub fn reserve_exact_triangles(&mut self, additional: usize) {
+        self.connectivity.reserve_exact(additional * 3);
+    }
+
+    /// Appends a single triangle `[a, b, c]`.
+    #[inline]
+    pub fn push_triangle(&mut self, tri: [u32; 3]) {
+        if self.offsets.is_empty() && (self.uniform_stride == 3 || self.connectivity.is_empty()) {
+            self.uniform_stride = 3;
+            self.connectivity.extend_from_slice(&tri);
+        } else {
+            self.push(tri);
+        }
+    }
+
+    /// Appends a cell given its vertex index slice.
+    #[inline]
+    pub fn push(&mut self, cell: impl AsRef<[u32]>) {
+        let cell = cell.as_ref();
+        if self.offsets.is_empty() {
+            if self.connectivity.is_empty() {
+                if !cell.is_empty()
+                    && let Ok(stride) = u32::try_from(cell.len())
+                {
+                    self.uniform_stride = stride;
+                    self.connectivity.extend_from_slice(cell);
+                    return;
+                }
+            } else if cell.len() == self.uniform_stride as usize {
+                self.connectivity.extend_from_slice(cell);
+                return;
+            }
+            self.promote_to_variable();
+        }
+        self.connectivity.extend_from_slice(cell);
+        self.offsets.push(self.connectivity.len() as u32);
+    }
+
+    /// Appends all cells from another `CellList`.
+    pub fn extend_from_cell_list(&mut self, other: &Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        if self.offsets.is_empty()
+            && other.offsets.is_empty()
+            && self.uniform_stride == other.uniform_stride
+        {
+            self.connectivity.extend_from_slice(&other.connectivity);
+            return;
+        }
+        self.promote_to_variable();
+        for cell in other.iter() {
+            self.connectivity.extend_from_slice(cell);
+            self.offsets.push(self.connectivity.len() as u32);
+        }
+    }
+
+    #[cold]
+    fn promote_to_variable(&mut self) {
+        if !self.offsets.is_empty() {
+            return;
+        }
+        let n = self.len();
+        let stride = self.uniform_stride;
+        self.offsets.reserve_exact(n + 1);
+        self.offsets.push(0);
+        for i in 1..=n {
+            self.offsets.push((i as u32) * stride);
+        }
+        self.uniform_stride = 0;
+    }
+
+    /// Returns the cell at `index` if in bounds.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&[u32]> {
+        if !self.offsets.is_empty() {
+            if index + 1 >= self.offsets.len() {
+                return None;
+            }
+            let start = self.offsets[index] as usize;
+            let end = self.offsets[index + 1] as usize;
+            Some(&self.connectivity[start..end])
+        } else if self.uniform_stride > 0 {
+            let stride = self.uniform_stride as usize;
+            let start = index.checked_mul(stride)?;
+            let end = start.checked_add(stride)?;
+            self.connectivity.get(start..end)
+        } else {
+            None
+        }
+    }
+
+    /// If all cells are triangles (or the list is empty), returns a zero-copy `&[[u32; 3]]` slice.
+    #[inline]
+    pub fn as_triangles(&self) -> Option<&[[u32; 3]]> {
+        if self.offsets.is_empty() && (self.uniform_stride == 3 || self.connectivity.is_empty()) {
+            Some(bytemuck::cast_slice(&self.connectivity))
+        } else {
+            None
+        }
+    }
+
+    /// If all cells share a uniform vertex count `stride`, returns `Some((stride, connectivity))`.
+    #[inline]
+    pub fn as_uniform(&self) -> Option<(usize, &[u32])> {
+        if self.offsets.is_empty() {
+            Some((self.uniform_stride as usize, &self.connectivity))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the raw flat connectivity slice.
+    #[inline]
+    pub fn connectivity(&self) -> &[u32] {
+        &self.connectivity
+    }
+
+    /// Returns the raw flat connectivity slice mutably (for in-place index remapping).
+    #[inline]
+    pub fn connectivity_mut(&mut self) -> &mut [u32] {
+        &mut self.connectivity
+    }
+
+    /// Reverses vertex order within every polygon in place.
+    pub fn reverse_winding(&mut self) {
+        if !self.offsets.is_empty() {
+            for win in self.offsets.windows(2) {
+                self.connectivity[win[0] as usize..win[1] as usize].reverse();
+            }
+        } else if self.uniform_stride > 1 {
+            let stride = self.uniform_stride as usize;
+            for chunk in self.connectivity.chunks_exact_mut(stride) {
+                chunk.reverse();
+            }
+        }
+    }
+
+    /// Appends all cells from `other`, adding `point_offset` to every vertex index.
+    pub fn extend_with_offset(&mut self, other: &Self, point_offset: u32) {
+        if other.is_empty() {
+            return;
+        }
+        if point_offset == 0 {
+            self.extend_from_cell_list(other);
+            return;
+        }
+        if self.is_empty() {
+            *self = other.clone();
+            for v in &mut self.connectivity {
+                *v += point_offset;
+            }
+            return;
+        }
+        if self.offsets.is_empty()
+            && other.offsets.is_empty()
+            && self.uniform_stride == other.uniform_stride
+        {
+            self.connectivity.reserve(other.connectivity.len());
+            self.connectivity
+                .extend(other.connectivity.iter().map(|&v| v + point_offset));
+            return;
+        }
+        self.promote_to_variable();
+        self.connectivity.reserve(other.connectivity.len());
+        self.offsets.reserve(other.len());
+        for cell in other.iter() {
+            self.connectivity
+                .extend(cell.iter().map(|&v| v + point_offset));
+            self.offsets.push(self.connectivity.len() as u32);
+        }
+    }
+
+    /// Returns the raw offsets slice (empty when uniform-stride).
+    #[inline]
+    pub fn offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+
+    /// Iterates over cell vertex index slices.
+    #[inline]
+    pub fn iter(&self) -> CellListIter<'_> {
+        CellListIter {
+            list: self,
+            front: 0,
+            back: self.len(),
+        }
+    }
+}
+
+impl PartialEq<Vec<Vec<u32>>> for CellList {
+    fn eq(&self, other: &Vec<Vec<u32>>) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b.as_slice())
+    }
+}
+
+impl Index<usize> for CellList {
+    type Output = [u32];
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("CellList index out of bounds")
+    }
+}
+
+impl From<Vec<Vec<u32>>> for CellList {
+    fn from(vecs: Vec<Vec<u32>>) -> Self {
+        let mut list = Self::new();
+        for v in vecs {
+            list.push(v);
+        }
+        list
+    }
+}
+
+impl From<Vec<&[u32]>> for CellList {
+    fn from(slices: Vec<&[u32]>) -> Self {
+        let mut list = Self::new();
+        for s in slices {
+            list.push(s);
+        }
+        list
+    }
+}
+
+impl<const N: usize> From<Vec<[u32; N]>> for CellList {
+    fn from(cells: Vec<[u32; N]>) -> Self {
+        if N == 0 {
+            let mut list = Self::new();
+            for _ in cells {
+                list.push(&[] as &[u32]);
+            }
+            return list;
+        }
+        let mut connectivity = Vec::with_capacity(cells.len() * N);
+        for c in cells {
+            connectivity.extend_from_slice(&c);
+        }
+        Self {
+            offsets: Vec::new(),
+            connectivity,
+            uniform_stride: N as u32,
+        }
+    }
+}
+
+impl FromIterator<Vec<u32>> for CellList {
+    fn from_iter<T: IntoIterator<Item = Vec<u32>>>(iter: T) -> Self {
+        let mut list = Self::new();
+        for v in iter {
+            list.push(v);
+        }
+        list
+    }
+}
+
+impl<const N: usize> FromIterator<[u32; N]> for CellList {
+    fn from_iter<T: IntoIterator<Item = [u32; N]>>(iter: T) -> Self {
+        let mut list = Self::new();
+        for c in iter {
+            list.push(c);
+        }
+        list
+    }
+}
+
+impl Extend<Vec<u32>> for CellList {
+    fn extend<T: IntoIterator<Item = Vec<u32>>>(&mut self, iter: T) {
+        for v in iter {
+            self.push(v);
+        }
+    }
+}
+
+impl<'a> FromIterator<&'a [u32]> for CellList {
+    fn from_iter<T: IntoIterator<Item = &'a [u32]>>(iter: T) -> Self {
+        let mut list = Self::new();
+        for c in iter {
+            list.push(c);
+        }
+        list
+    }
+}
+
+impl<'a> Extend<&'a [u32]> for CellList {
+    fn extend<T: IntoIterator<Item = &'a [u32]>>(&mut self, iter: T) {
+        for c in iter {
+            self.push(c);
+        }
+    }
+}
+
+impl<const N: usize> Extend<[u32; N]> for CellList {
+    fn extend<T: IntoIterator<Item = [u32; N]>>(&mut self, iter: T) {
+        for c in iter {
+            self.push(c);
+        }
+    }
+}
+
+/// Iterator over cell slices in a [`CellList`].
+pub struct CellListIter<'a> {
+    list: &'a CellList,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for CellListIter<'a> {
+    type Item = &'a [u32];
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let item = self.list.get(self.front);
+        self.front += 1;
+        item
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.back - self.front;
+        (rem, Some(rem))
+    }
+}
+
+impl<'a> DoubleEndedIterator for CellListIter<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        self.list.get(self.back)
+    }
+}
+
+impl<'a> ExactSizeIterator for CellListIter<'a> {}
+impl<'a> FusedIterator for CellListIter<'a> {}
+
+impl<'a> IntoIterator for &'a CellList {
+    type Item = &'a [u32];
+    type IntoIter = CellListIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// Polygonal mesh dataset (equivalent to `vtkPolyData`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PolyData {
@@ -101,8 +534,8 @@ pub struct PolyData {
     pub verts: Vec<u32>,
     /// Polylines: each polyline is a list of point indices.
     pub lines: Vec<Vec<u32>>,
-    /// Polygons (triangles, quads, n-gons): each polygon is a list of point indices.
-    pub polys: Vec<Vec<u32>>,
+    /// Polygons (triangles, quads, n-gons) stored in compact flat [`CellList`].
+    pub polys: CellList,
     /// Triangle strips: each strip is a list of point indices.
     pub strips: Vec<Vec<u32>>,
     pub point_data: FieldData,
@@ -118,10 +551,9 @@ impl PolyData {
 
     /// Creates a `PolyData` from points and triangle index triples.
     pub fn from_triangles(points: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>) -> Self {
-        let polys = triangles.into_iter().map(|t| t.to_vec()).collect();
         Self {
             points,
-            polys,
+            polys: CellList::from_triangles(triangles),
             ..Default::default()
         }
     }
@@ -143,32 +575,64 @@ impl PolyData {
 
     /// Computes smooth vertex normals if `polys` are present and stores them in `point_data`.
     pub fn compute_normals(&mut self) {
-        let mut normals = vec![Vec3::ZERO; self.points.len()];
-        for poly in &self.polys {
-            if poly.len() < 3 || poly.iter().any(|&id| id as usize >= self.points.len()) {
-                continue;
+        let n_pts = self.points.len();
+        let mut flat = vec![0.0f32; n_pts * 3];
+        let normals: &mut [[f32; 3]] = bytemuck::cast_slice_mut(&mut flat);
+        let pts = &self.points;
+        if let Some(tris) = self.polys.as_triangles() {
+            for &[i0, i1, i2] in tris {
+                let (u0, u1, u2) = (i0 as usize, i1 as usize, i2 as usize);
+                if u0 >= n_pts || u1 >= n_pts || u2 >= n_pts {
+                    continue;
+                }
+                let p0 = Vec3::from_array(pts[u0]);
+                let a = Vec3::from_array(pts[u1]) - p0;
+                let b = Vec3::from_array(pts[u2]) - p0;
+                let n = a.cross(b).to_array();
+                normals[u0][0] += n[0];
+                normals[u0][1] += n[1];
+                normals[u0][2] += n[2];
+                normals[u1][0] += n[0];
+                normals[u1][1] += n[1];
+                normals[u1][2] += n[2];
+                normals[u2][0] += n[0];
+                normals[u2][1] += n[1];
+                normals[u2][2] += n[2];
             }
-            let p0 = Vec3::from_array(self.points[poly[0] as usize]);
-            let normal = poly[1..].windows(2).fold(Vec3::ZERO, |normal, pair| {
-                let a = Vec3::from_array(self.points[pair[0] as usize]) - p0;
-                let b = Vec3::from_array(self.points[pair[1] as usize]) - p0;
-                normal + a.cross(b)
-            });
-            for &id in poly {
-                normals[id as usize] += normal;
+        } else {
+            for poly in &self.polys {
+                if poly.len() < 3 || poly.iter().any(|&id| id as usize >= n_pts) {
+                    continue;
+                }
+                let p0 = Vec3::from_array(pts[poly[0] as usize]);
+                let normal = poly[1..].windows(2).fold(Vec3::ZERO, |normal, pair| {
+                    let a = Vec3::from_array(pts[pair[0] as usize]) - p0;
+                    let b = Vec3::from_array(pts[pair[1] as usize]) - p0;
+                    normal + a.cross(b)
+                });
+                let n = normal.to_array();
+                for &id in poly {
+                    let slot = &mut normals[id as usize];
+                    slot[0] += n[0];
+                    slot[1] += n[1];
+                    slot[2] += n[2];
+                }
             }
         }
-        let flat = normals
-            .into_iter()
-            .flat_map(|normal| {
-                let len = normal.length();
-                if len > 1e-12 && len.is_finite() {
-                    (normal / len).to_array()
-                } else {
-                    [0.0, 0.0, 1.0]
-                }
-            })
-            .collect();
+        let normalize = |slot: &mut [f32; 3]| {
+            let v = Vec3::from_array(*slot);
+            let len = v.length();
+            *slot = if len > 1e-12 && len.is_finite() {
+                (v / len).to_array()
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+        };
+        if n_pts >= 16_384 {
+            normals.par_iter_mut().for_each(normalize);
+        } else {
+            normals.iter_mut().for_each(normalize);
+        }
         self.point_data
             .set_normals(DataArray::new("Normals", 3, crate::ArrayData::F32(flat)));
     }
@@ -177,6 +641,14 @@ impl PolyData {
     /// accurately) and triangle strips into a flat list of `[u32; 3]` triangles.
     pub fn triangulate(&self) -> Vec<[u32; 3]> {
         let n_pts = self.points.len();
+        if self.strips.is_empty()
+            && let Some(tris) = self.polys.as_triangles()
+            && tris
+                .iter()
+                .all(|&[a, b, c]| (a as usize) < n_pts && (b as usize) < n_pts && (c as usize) < n_pts)
+        {
+            return tris.to_vec();
+        }
         let mut tris = Vec::with_capacity(self.polys.len() * 2);
         for poly in &self.polys {
             triangulate_polygon(&self.points, poly, &mut tris);

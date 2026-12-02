@@ -182,15 +182,8 @@ fn reflect_field_vectors(fd: &FieldData, axis: usize) -> FieldData {
 }
 
 fn reflect_polydata(pd: &PolyData, axis: usize, coord: f32) -> PolyData {
-    let polys: Vec<Vec<u32>> = pd
-        .polys
-        .iter()
-        .map(|poly| {
-            let mut r = poly.clone();
-            r.reverse();
-            r
-        })
-        .collect();
+    let mut polys = pd.polys.clone();
+    polys.reverse_winding();
     let strips: Vec<Vec<u32>> = pd
         .strips
         .iter()

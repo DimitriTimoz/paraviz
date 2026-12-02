@@ -59,10 +59,11 @@ impl SphereSource {
         }
         let ring = |j: usize| ring_start + (j - 1) as u32 * n_theta as u32;
 
-        let mut polys: Vec<Vec<u32>> = Vec::with_capacity(2 * n_theta * n_rings.max(1));
+        let mut polys = paraviz_core::CellList::new();
+        polys.reserve_exact_triangles(2 * n_theta * n_rings.max(1));
         for i in 0..n_theta {
             let i1 = (i + 1) % n_theta;
-            polys.push(vec![pole_top, ring(1) + i as u32, ring(1) + i1 as u32]);
+            polys.push_triangle([pole_top, ring(1) + i as u32, ring(1) + i1 as u32]);
         }
         for j in 1..n_rings {
             for i in 0..n_theta {
@@ -71,14 +72,18 @@ impl SphereSource {
                 let b = ring(j) + i1 as u32;
                 let cc = ring(j + 1) + i1 as u32;
                 let d = ring(j + 1) + i as u32;
-                polys.push(vec![a, b, cc]);
-                polys.push(vec![a, cc, d]);
+                polys.push_triangle([a, b, cc]);
+                polys.push_triangle([a, cc, d]);
             }
         }
         if n_rings >= 1 {
             for i in 0..n_theta {
                 let i1 = (i + 1) % n_theta;
-                polys.push(vec![ring(n_rings) + i as u32, ring(n_rings) + i1 as u32, pole_bot]);
+                polys.push_triangle([
+                    ring(n_rings) + i as u32,
+                    ring(n_rings) + i1 as u32,
+                    pole_bot,
+                ]);
             }
         }
 
@@ -153,7 +158,7 @@ impl CubeSource {
 
         let mut pd = PolyData {
             points,
-            polys,
+            polys: polys.into(),
             ..Default::default()
         };
         pd.point_data
@@ -232,7 +237,7 @@ impl ConeSource {
 
         PolyData {
             points,
-            polys,
+            polys: polys.into(),
             ..Default::default()
         }
     }
@@ -335,7 +340,7 @@ impl CylinderSource {
 
         let mut pd = PolyData {
             points,
-            polys,
+            polys: polys.into(),
             ..Default::default()
         };
         pd.point_data
@@ -417,7 +422,7 @@ impl PlaneSource {
 
         let mut pd = PolyData {
             points,
-            polys,
+            polys: polys.into(),
             ..Default::default()
         };
         pd.point_data
@@ -568,7 +573,7 @@ impl ArrowSource {
 
         let mut pd = PolyData {
             points,
-            polys,
+            polys: polys.into(),
             ..Default::default()
         };
         let _ = &mut pd;
@@ -638,7 +643,7 @@ impl DiskSource {
 
         PolyData {
             points,
-            polys,
+            polys: polys.into(),
             ..Default::default()
         }
     }
@@ -722,7 +727,7 @@ impl TorusSource {
 
         let mut pd = PolyData {
             points,
-            polys,
+            polys: polys.into(),
             ..Default::default()
         };
         pd.point_data

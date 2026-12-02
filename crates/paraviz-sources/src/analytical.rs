@@ -68,32 +68,51 @@ impl WaveletSource {
         let scale_z = if nz > 1 { 1.0 / (nz - 1) as f64 } else { 1.0 };
         let temp2 = 1.0 / (2.0 * self.std_dev * self.std_dev);
 
-        let total = nx * ny * nz;
-        let values: Vec<f32> = (0..total)
-            .into_par_iter()
-            .map(|idx| {
-                let k = idx / (nx * ny);
-                let rem = idx % (nx * ny);
-                let j = rem / nx;
-                let i = rem % nx;
-
-                let x = x0 as f64 + i as f64;
-                let y = y0 as f64 + j as f64;
-                let z = z0 as f64 + k as f64;
-
-                let dx = (x - self.center[0]) * scale_x;
-                let dy = (y - self.center[1]) * scale_y;
-                let dz = (z - self.center[2]) * scale_z;
-                let r2 = dx * dx + dy * dy + dz * dz;
-
-                // matches vtkRTAnalyticSource (verified against ParaView 6.0.1)
-                let gauss = self.maximum * (-r2 * temp2).exp();
-                let sx = self.x_mag * (-self.x_freq * dx).sin();
-                let cy = self.y_mag * (-self.y_freq * dy).sin();
-                let sz = self.z_mag * (self.z_freq * dz).cos();
-                (gauss + sx + cy + sz) as f32
+        // Separable 1D precomputation: exp(-(dx^2+dy^2+dz^2)*temp2) = ex * ey * ez
+        let x_terms: Vec<(f64, f64)> = (0..nx)
+            .map(|i| {
+                let dx = ((x0 as f64 + i as f64) - self.center[0]) * scale_x;
+                (
+                    (-dx * dx * temp2).exp(),
+                    self.x_mag * (-self.x_freq * dx).sin(),
+                )
             })
             .collect();
+        let y_terms: Vec<(f64, f64)> = (0..ny)
+            .map(|j| {
+                let dy = ((y0 as f64 + j as f64) - self.center[1]) * scale_y;
+                (
+                    (-dy * dy * temp2).exp(),
+                    self.y_mag * (-self.y_freq * dy).sin(),
+                )
+            })
+            .collect();
+        let z_terms: Vec<(f64, f64)> = (0..nz)
+            .map(|k| {
+                let dz = ((z0 as f64 + k as f64) - self.center[2]) * scale_z;
+                (
+                    self.maximum * (-dz * dz * temp2).exp(),
+                    self.z_mag * (self.z_freq * dz).cos(),
+                )
+            })
+            .collect();
+
+        let plane = nx * ny;
+        let mut values = vec![0.0f32; plane * nz];
+        values
+            .par_chunks_mut(plane)
+            .enumerate()
+            .for_each(|(k, z_slice)| {
+                let (ez_max, sz) = z_terms[k];
+                for (j, row) in z_slice.chunks_exact_mut(nx).enumerate() {
+                    let (ey, cy) = y_terms[j];
+                    let eyz = ez_max * ey;
+                    let syz = cy + sz;
+                    for (dst, &(ex, sx)) in row.iter_mut().zip(&x_terms) {
+                        *dst = (eyz * ex + sx + syz) as f32;
+                    }
+                }
+            });
 
         let mut img = ImageData::new([nx, ny, nz], origin, spacing);
         img.point_data
@@ -108,10 +127,21 @@ impl Source for WaveletSource {
     }
 
     fn request_information(&self) -> PipelineInfo {
+        let [x0, x1, y0, y1, z0, z1] = self.whole_extent;
+        let nx = (x1 - x0 + 1).max(1) as f32;
+        let ny = (y1 - y0 + 1).max(1) as f32;
+        let nz = (z1 - z0 + 1).max(1) as f32;
         PipelineInfo {
             time_steps: vec![0.0, 0.25, 0.5, 0.75, 1.0],
             current_time: 0.0,
-            bounds: Some(self.build(0.0).bounds()),
+            bounds: Some(paraviz_core::BoundingBox::new(
+                glam::Vec3::new(x0 as f32, y0 as f32, z0 as f32),
+                glam::Vec3::new(
+                    x0 as f32 + (nx - 1.0),
+                    y0 as f32 + (ny - 1.0),
+                    z0 as f32 + (nz - 1.0),
+                ),
+            )),
         }
     }
 
@@ -312,7 +342,7 @@ impl SuperquadricSource {
 
         let mut pd = PolyData {
             points,
-            polys,
+            polys: polys.into(),
             ..Default::default()
         };
         pd.compute_normals();

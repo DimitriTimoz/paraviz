@@ -188,30 +188,29 @@ fn decimate_polydata(poly: &PolyData, target_reduction: f32, preserve_boundaries
     let mut positions = poly.points.clone();
     let mut quadrics = vec![Quadric::default(); n_pts];
     let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); n_pts];
-    let mut tri_list: Vec<[usize; 3]> = tris
-        .iter()
-        .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
-        .collect();
+    let mut tri_list: Vec<[u32; 3]> = tris;
     let mut tri_alive = vec![true; initial_tris];
 
-    let mut edge_counts: FxHashMap<(usize, usize), u32> = FxHashMap::default();
+    let mut edge_counts: FxHashMap<(u32, u32), u32> =
+        FxHashMap::with_capacity_and_hasher(initial_tris * 3 / 2 + 16, Default::default());
     for (ti, &[a, b, c]) in tri_list.iter().enumerate() {
-        vert_tris[a].push(ti);
-        vert_tris[b].push(ti);
-        vert_tris[c].push(ti);
+        let (au, bu, cu) = (a as usize, b as usize, c as usize);
+        vert_tris[au].push(ti);
+        vert_tris[bu].push(ti);
+        vert_tris[cu].push(ti);
 
-        let pa = Vec3::from_array(positions[a]).as_dvec3();
-        let pb = Vec3::from_array(positions[b]).as_dvec3();
-        let pc = Vec3::from_array(positions[c]).as_dvec3();
+        let pa = Vec3::from_array(positions[au]).as_dvec3();
+        let pb = Vec3::from_array(positions[bu]).as_dvec3();
+        let pc = Vec3::from_array(positions[cu]).as_dvec3();
         let n = (pb - pa).cross(pc - pa);
         let len = n.length();
         if len > 1e-12 {
             let nn = n / len;
             let d = -nn.dot(pa);
             let q = Quadric::from_plane(nn.x, nn.y, nn.z, d);
-            quadrics[a] = quadrics[a].add(&q);
-            quadrics[b] = quadrics[b].add(&q);
-            quadrics[c] = quadrics[c].add(&q);
+            quadrics[au] = quadrics[au].add(&q);
+            quadrics[bu] = quadrics[bu].add(&q);
+            quadrics[cu] = quadrics[cu].add(&q);
         }
         for (u, v) in [(a, b), (b, c), (c, a)] {
             let key = if u < v { (u, v) } else { (v, u) };
@@ -223,53 +222,56 @@ fn decimate_polydata(poly: &PolyData, target_reduction: f32, preserve_boundaries
     if preserve_boundaries {
         for (&(u, v), &cnt) in &edge_counts {
             if cnt == 1 {
-                is_boundary[u] = true;
-                is_boundary[v] = true;
+                is_boundary[u as usize] = true;
+                is_boundary[v as usize] = true;
             }
         }
     }
 
-    let mut heap = BinaryHeap::with_capacity(edge_counts.len());
     let mut version = vec![0u32; n_pts];
     let mut alive_vert = vec![true; n_pts];
 
-    let push_edge = |heap: &mut BinaryHeap<HeapItem>,
-                     u: usize,
-                     v: usize,
-                     positions: &[[f32; 3]],
-                     quadrics: &[Quadric],
-                     version: &[u32],
-                     is_boundary: &[bool]| {
+    let make_edge_item = |u: usize,
+                          v: usize,
+                          positions: &[[f32; 3]],
+                          quadrics: &[Quadric],
+                          version: &[u32],
+                          is_boundary: &[bool]|
+     -> Option<HeapItem> {
         if u == v || (preserve_boundaries && (is_boundary[u] || is_boundary[v])) {
-            return;
+            return None;
         }
         let q = quadrics[u].add(&quadrics[v]);
         let p0 = Vec3::from_array(positions[u]).as_dvec3();
         let p1 = Vec3::from_array(positions[v]).as_dvec3();
         let (opt, cost) = q.optimal_position(p0, p1);
-        heap.push(HeapItem {
+        Some(HeapItem {
             cost,
             u,
             v,
             ver_u: version[u],
             ver_v: version[v],
             target: opt.as_vec3().to_array(),
-        });
+        })
     };
 
-    for &(u, v) in edge_counts.keys() {
-        push_edge(
-            &mut heap,
-            u,
-            v,
-            &positions,
-            &quadrics,
-            &version,
-            &is_boundary,
-        );
-    }
+    let initial_items: Vec<HeapItem> = edge_counts
+        .keys()
+        .filter_map(|&(u, v)| {
+            make_edge_item(
+                u as usize,
+                v as usize,
+                &positions,
+                &quadrics,
+                &version,
+                &is_boundary,
+            )
+        })
+        .collect();
+    let mut heap = BinaryHeap::from(initial_items);
 
     let mut current_tris = initial_tris;
+    let mut neighbors = Vec::with_capacity(16);
     while current_tris > target_tris {
         let Some(item) = heap.pop() else {
             break;
@@ -290,14 +292,16 @@ fn decimate_polydata(poly: &PolyData, target_reduction: f32, preserve_boundaries
         version[u] = version[u].wrapping_add(1);
 
         let moved_tris = std::mem::take(&mut vert_tris[v]);
+        let u32_u = u as u32;
+        let u32_v = v as u32;
         for ti in moved_tris {
             if !tri_alive[ti] {
                 continue;
             }
             let t = &mut tri_list[ti];
             for idx in t.iter_mut() {
-                if *idx == v {
-                    *idx = u;
+                if *idx == u32_v {
+                    *idx = u32_u;
                 }
             }
             if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
@@ -310,24 +314,26 @@ fn decimate_polydata(poly: &PolyData, target_reduction: f32, preserve_boundaries
         vert_tris[u].retain(|&ti| tri_alive[ti]);
 
         // Re-evaluate incident edges around u
-        let mut neighbors = Vec::new();
+        neighbors.clear();
         for &ti in &vert_tris[u] {
             for &w in &tri_list[ti] {
-                if w != u && alive_vert[w] && !neighbors.contains(&w) {
-                    neighbors.push(w);
+                let wu = w as usize;
+                if wu != u && alive_vert[wu] && !neighbors.contains(&wu) {
+                    neighbors.push(wu);
                 }
             }
         }
-        for w in neighbors {
-            push_edge(
-                &mut heap,
+        for &w in &neighbors {
+            if let Some(item) = make_edge_item(
                 u,
                 w,
                 &positions,
                 &quadrics,
                 &version,
                 &is_boundary,
-            );
+            ) {
+                heap.push(item);
+            }
         }
     }
 
@@ -335,27 +341,29 @@ fn decimate_polydata(poly: &PolyData, target_reduction: f32, preserve_boundaries
     let mut old_to_new = vec![u32::MAX; n_pts];
     let mut new_points = Vec::new();
     let mut kept_old_indices = Vec::new();
-    let mut new_polys = Vec::with_capacity(current_tris);
+    let mut new_polys = paraviz_core::CellList::new();
+    new_polys.reserve_exact_triangles(current_tris);
 
     for (ti, &alive) in tri_alive.iter().enumerate() {
         if !alive {
             continue;
         }
         let t = tri_list[ti];
-        let mut poly_out = Vec::with_capacity(3);
-        for old_v in t {
-            let mapped = if old_to_new[old_v] == u32::MAX {
+        let mut poly_out = [0u32; 3];
+        for (k, &old_v) in t.iter().enumerate() {
+            let ov = old_v as usize;
+            let mapped = if old_to_new[ov] == u32::MAX {
                 let id = new_points.len() as u32;
-                old_to_new[old_v] = id;
-                new_points.push(positions[old_v]);
-                kept_old_indices.push(old_v);
+                old_to_new[ov] = id;
+                new_points.push(positions[ov]);
+                kept_old_indices.push(ov);
                 id
             } else {
-                old_to_new[old_v]
+                old_to_new[ov]
             };
-            poly_out.push(mapped);
+            poly_out[k] = mapped;
         }
-        new_polys.push(poly_out);
+        new_polys.push_triangle(poly_out);
     }
 
     let mut out = PolyData {

@@ -73,11 +73,29 @@ pub fn write_vtk_xml_with_format(
             write_field_section(&mut w, "CellData", &poly.cell_data, format, &mut appended_buf)?;
             write_points_section(&mut w, &poly.points, format, &mut appended_buf)?;
 
-            let vert_cells: Vec<Vec<u32>> = poly.verts.iter().map(|&v| vec![v]).collect();
-            write_cell_group(&mut w, "Verts", &vert_cells, format, &mut appended_buf)?;
-            write_cell_group(&mut w, "Lines", &poly.lines, format, &mut appended_buf)?;
-            write_cell_group(&mut w, "Strips", &poly.strips, format, &mut appended_buf)?;
-            write_cell_group(&mut w, "Polys", &poly.polys, format, &mut appended_buf)?;
+            let vert_cells: Vec<[u32; 1]> = poly.verts.iter().map(|&v| [v]).collect();
+            write_cell_group(
+                &mut w,
+                "Verts",
+                vert_cells.iter().map(|c| c.as_slice()),
+                format,
+                &mut appended_buf,
+            )?;
+            write_cell_group(
+                &mut w,
+                "Lines",
+                poly.lines.iter().map(Vec::as_slice),
+                format,
+                &mut appended_buf,
+            )?;
+            write_cell_group(
+                &mut w,
+                "Strips",
+                poly.strips.iter().map(Vec::as_slice),
+                format,
+                &mut appended_buf,
+            )?;
+            write_cell_group(&mut w, "Polys", poly.polys.iter(), format, &mut appended_buf)?;
             writeln!(w, "    </Piece>")?;
             write_field_section(&mut w, "FieldData", &poly.field_data, format, &mut appended_buf)?;
             writeln!(w, "  </PolyData>")?;
@@ -353,15 +371,15 @@ fn write_points_section(
     Ok(())
 }
 
-fn write_cell_group(
+fn write_cell_group<'a>(
     w: &mut impl Write,
     tag: &str,
-    cells: &[Vec<u32>],
+    cells: impl IntoIterator<Item = &'a [u32]>,
     format: VtkXmlFormat,
     appended_buf: &mut Vec<u8>,
 ) -> Result<()> {
     let mut conn = Vec::new();
-    let mut offs = Vec::with_capacity(cells.len());
+    let mut offs = Vec::new();
     for cell in cells {
         for &idx in cell {
             conn.push(idx as i32);

@@ -33,7 +33,7 @@ fn make_box_polydata() -> DataSet {
     let scalars: Vec<f32> = points.iter().map(|p| p[0] + p[1] + p[2]).collect();
     let mut poly = PolyData {
         points,
-        polys: quads,
+        polys: quads.into(),
         ..Default::default()
     };
     poly.point_data
@@ -658,7 +658,7 @@ fn make_quad_poly(x0: f32, x1: f32, y0: f32, y1: f32, z: f32, scalar: Option<f32
     ];
     let mut poly = PolyData {
         points,
-        polys: vec![vec![0, 1, 2, 3]],
+        polys: vec![vec![0, 1, 2, 3]].into(),
         ..Default::default()
     };
     if let Some(s) = scalar {

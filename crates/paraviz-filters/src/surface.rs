@@ -149,7 +149,7 @@ fn extract_structured_grid_topology(
         };
         return PolyData {
             points: points.to_vec_par(),
-            polys,
+            polys: polys.into(),
             point_data: point_data.clone(),
             cell_data: cdata,
             ..Default::default()
@@ -301,7 +301,7 @@ fn extract_structured_grid_topology(
 
     PolyData {
         points: boundary_points,
-        polys,
+        polys: polys.into(),
         point_data: pdata,
         cell_data: cdata,
         ..Default::default()
@@ -360,9 +360,45 @@ impl FaceKey {
     }
 }
 
+enum FaceVerts {
+    Inline([u32; 4], u8),
+    Many(Vec<u32>),
+}
+
+impl FaceVerts {
+    fn from_iter(iter: impl Iterator<Item = u32>, len_hint: usize) -> Self {
+        if len_hint <= 4 {
+            let mut arr = [0u32; 4];
+            let mut n = 0usize;
+            for v in iter {
+                if n < 4 {
+                    arr[n] = v;
+                    n += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(len_hint);
+                    vec.extend_from_slice(&arr);
+                    vec.push(v);
+                    return Self::Many(vec);
+                }
+            }
+            Self::Inline(arr, n as u8)
+        } else {
+            Self::Many(iter.collect())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline(arr, len) => &arr[..*len as usize],
+            Self::Many(v) => v,
+        }
+    }
+}
+
 enum FaceEntry {
     Single {
-        verts: Vec<u32>,
+        verts: FaceVerts,
         cell_idx: usize,
     },
     Shared,
@@ -374,17 +410,24 @@ fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
         return PolyData::new();
     }
 
-    // Extract faces of 3D cells in parallel.
-    let face_candidates: Vec<(FaceKey, Vec<u32>, usize)> = (0..n_cells)
+    // Extract faces of 3D cells in parallel per tile (avoids per-cell Vec::new() allocations).
+    const TILE: usize = 1024;
+    let face_tiles: Vec<Vec<(FaceKey, FaceVerts, usize)>> = (0..n_cells.div_ceil(TILE))
         .into_par_iter()
-        .flat_map_iter(|cell_idx| {
-            let ct = ug.cell_types[cell_idx];
-            let pts = ug.cell_points(cell_idx);
+        .map(|tile| {
+            let start = tile * TILE;
+            let end = (start + TILE).min(n_cells);
             let mut local = Vec::new();
-            if ct.dimension() == 3 {
+            for cell_idx in start..end {
+                let ct = ug.cell_types[cell_idx];
+                if ct.dimension() != 3 {
+                    continue;
+                }
+                let pts = ug.cell_points(cell_idx);
                 for f in ct.faces(pts.len()) {
-                    let verts: Vec<u32> = f.into_iter().map(|li| pts[li]).collect();
-                    let key = FaceKey::from_slice(&verts);
+                    let len = f.len();
+                    let verts = FaceVerts::from_iter(f.into_iter().map(|li| pts[li]), len);
+                    let key = FaceKey::from_slice(verts.as_slice());
                     local.push((key, verts, cell_idx));
                 }
             }
@@ -392,9 +435,9 @@ fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
         })
         .collect();
 
-    let mut face_map: FxHashMap<FaceKey, FaceEntry> =
-        fx_map_with_capacity(face_candidates.len());
-    for (key, verts, cell_idx) in face_candidates {
+    let total_candidates: usize = face_tiles.iter().map(Vec::len).sum();
+    let mut face_map: FxHashMap<FaceKey, FaceEntry> = fx_map_with_capacity(total_candidates);
+    for (key, verts, cell_idx) in face_tiles.into_iter().flatten() {
         match face_map.get_mut(&key) {
             Some(entry) => {
                 *entry = FaceEntry::Shared;
@@ -405,7 +448,7 @@ fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
         }
     }
 
-    let mut polys = Vec::new();
+    let mut polys = paraviz_core::CellList::new();
     let mut poly_cell_indices = Vec::new();
     let mut lines = Vec::new();
     let mut verts = Vec::new();
@@ -427,15 +470,16 @@ fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
                 if ct == CellType::TriangleStrip {
                     for k in 0..pts.len().saturating_sub(2) {
                         if k % 2 == 0 {
-                            polys.push(vec![pts[k], pts[k + 1], pts[k + 2]]);
+                            polys.push_triangle([pts[k], pts[k + 1], pts[k + 2]]);
                         } else {
-                            polys.push(vec![pts[k + 1], pts[k], pts[k + 2]]);
+                            polys.push_triangle([pts[k + 1], pts[k], pts[k + 2]]);
                         }
                         poly_cell_indices.push(cell_idx);
                     }
                 } else {
                     for f in ct.faces(pts.len()) {
-                        polys.push(f.into_iter().map(|li| pts[li]).collect());
+                        let fv = FaceVerts::from_iter(f.iter().map(|&li| pts[li]), f.len());
+                        polys.push(fv.as_slice());
                         poly_cell_indices.push(cell_idx);
                     }
                 }
@@ -445,7 +489,7 @@ fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
     }
 
     // Emit boundary faces from 3D cells (count == 1) in deterministic cell order.
-    let mut boundary_faces: Vec<(usize, Vec<u32>)> = face_map
+    let mut boundary_faces: Vec<(usize, FaceVerts)> = face_map
         .into_values()
         .filter_map(|entry| match entry {
             FaceEntry::Single { verts, cell_idx } => Some((cell_idx, verts)),
@@ -454,7 +498,7 @@ fn extract_unstructured_surface(ug: &UnstructuredGrid) -> PolyData {
         .collect();
     boundary_faces.sort_by_key(|(cidx, _)| *cidx);
     for (cidx, fverts) in boundary_faces {
-        polys.push(fverts);
+        polys.push(fverts.as_slice());
         poly_cell_indices.push(cidx);
     }
 

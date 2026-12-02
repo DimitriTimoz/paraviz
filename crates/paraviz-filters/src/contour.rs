@@ -304,7 +304,8 @@ fn contour_grid<T: Copy + Into<f64> + Sync>(
         edge(1, 1, 0, 2, false),
         edge(0, 1, 0, 2, false),
     ];
-    let slabs: Vec<Vec<[usize; 3]>> = (0..nz - 1)
+    let edge_offsets_u32 = edge_offsets.map(|e| e as u32);
+    let slabs: Vec<Vec<[u32; 3]>> = (0..nz - 1)
         .into_par_iter()
         .map(|k| {
             let classify = |index: usize| usize::from(scalars[index].into() < iso);
@@ -330,7 +331,7 @@ fn contour_grid<T: Copy + Into<f64> + Sync>(
                     if case == 0 || case == 255 {
                         continue;
                     }
-                    let base = (row + i) * 6;
+                    let base = ((row + i) * 6) as u32;
                     for tri in TRI_TABLE[case]
                         .as_chunks::<3>()
                         .0
@@ -338,9 +339,9 @@ fn contour_grid<T: Copy + Into<f64> + Sync>(
                         .take_while(|tri| tri[0] >= 0)
                     {
                         triangles.push([
-                            base + edge_offsets[tri[0] as usize],
-                            base + edge_offsets[tri[1] as usize],
-                            base + edge_offsets[tri[2] as usize],
+                            base + edge_offsets_u32[tri[0] as usize],
+                            base + edge_offsets_u32[tri[1] as usize],
+                            base + edge_offsets_u32[tri[2] as usize],
                         ]);
                     }
                 }
@@ -352,20 +353,32 @@ fn contour_grid<T: Copy + Into<f64> + Sync>(
 
     let mut out = PolyData::new();
     let mut edges = Vec::new();
-    let triangle_count = slabs.iter().map(Vec::len).sum();
+    let triangle_count: usize = slabs.iter().map(Vec::len).sum();
     if triangle_count != 0 {
-        out.polys.reserve_exact(triangle_count);
+        out.polys.reserve_exact_triangles(triangle_count);
+        let est_verts = if merge_vertices {
+            triangle_count / 2 + 64
+        } else {
+            triangle_count * 3
+        };
+        out.points.reserve(est_verts);
+        edges.reserve(est_verts);
         // Only two adjacent planes can share vertices with the current slab.
         let plane_edges = plane * 3;
         let cache_len = if merge_vertices { plane_edges } else { 0 };
         let mut lower = vec![u32::MAX; cache_len];
         let mut upper = vec![u32::MAX; cache_len];
+        let image_geom = match points {
+            GridPoints::Image(img) => Some((img.origin, img.spacing)),
+            _ => None,
+        };
         for (k, triangles) in slabs.into_iter().enumerate() {
             check_cancelled(cancel)?;
             let start = k * plane;
             for triangle in triangles {
-                let mut indices = [0; 3];
-                for (index, edge) in indices.iter_mut().zip(triangle) {
+                let mut indices = [0u32; 3];
+                for (index, edge_u32) in indices.iter_mut().zip(triangle) {
+                    let edge = edge_u32 as usize;
                     let key = edge / 2;
                     let cached = if !merge_vertices {
                         None
@@ -380,16 +393,42 @@ fn contour_grid<T: Copy + Into<f64> + Sync>(
                         *index = value;
                         continue;
                     }
-                    let low = start + key / 3;
-                    let high = low + edge_strides[key % 3];
-                    let (a, b) = if edge % 2 == 0 {
+                    let cell_pt = key / 3;
+                    let axis = key % 3;
+                    let low = start + cell_pt;
+                    let high = low + edge_strides[axis];
+                    let (a, b) = if edge.is_multiple_of(2) {
                         (low, high)
                     } else {
                         (high, low)
                     };
+                    let (pa, pb) = if let Some((origin, spacing)) = image_geom {
+                        let k_low = k + usize::from(cell_pt >= plane);
+                        let rem = if cell_pt >= plane { cell_pt - plane } else { cell_pt };
+                        let j_low = rem / nx;
+                        let i_low = rem % nx;
+                        let p_low = [
+                            (origin[0] + i_low as f64 * spacing[0]) as f32,
+                            (origin[1] + j_low as f64 * spacing[1]) as f32,
+                            (origin[2] + k_low as f64 * spacing[2]) as f32,
+                        ];
+                        let mut p_high = p_low;
+                        p_high[axis] = match axis {
+                            0 => (origin[0] + (i_low + 1) as f64 * spacing[0]) as f32,
+                            1 => (origin[1] + (j_low + 1) as f64 * spacing[1]) as f32,
+                            _ => (origin[2] + (k_low + 1) as f64 * spacing[2]) as f32,
+                        };
+                        if edge.is_multiple_of(2) {
+                            (p_low, p_high)
+                        } else {
+                            (p_high, p_low)
+                        }
+                    } else {
+                        (points.at_linear(a), points.at_linear(b))
+                    };
                     let (t, position) = interp_edge_pos(
-                        points.at_linear(a),
-                        points.at_linear(b),
+                        pa,
+                        pb,
                         scalars[a].into(),
                         scalars[b].into(),
                         iso,
@@ -408,7 +447,7 @@ fn contour_grid<T: Copy + Into<f64> + Sync>(
                     out.points.push(position);
                     edges.push((a, b, t));
                 }
-                out.polys.push(indices.to_vec());
+                out.polys.push_triangle(indices);
             }
             if merge_vertices {
                 std::mem::swap(&mut lower, &mut upper);

@@ -180,7 +180,7 @@ impl StlMeshBuilder {
     fn finish(self) -> PolyData {
         let mut poly = PolyData {
             points: self.points,
-            polys: self.polys,
+            polys: self.polys.into(),
             ..Default::default()
         };
         // vtkSTLReader exposes a per-cell solid id, not normals arrays.
@@ -201,21 +201,83 @@ pub fn write_stl(path: impl AsRef<Path>, poly: &PolyData) -> Result<()> {
 
 /// Writes a [`PolyData`] surface mesh as a Binary STL file.
 pub fn write_stl_binary(path: impl AsRef<Path>, poly: &PolyData) -> Result<()> {
-    let tris = collect_stl_triangles(poly);
     let file = fs::File::create(path)?;
-    let mut w = BufWriter::new(file);
+    let mut w = BufWriter::with_capacity(256 * 1024, file);
 
     let mut header = [0u8; 80];
     let banner = b"ParaViz Binary STL";
     header[..banner.len()].copy_from_slice(banner);
     w.write_all(&header)?;
-    w.write_all(&(tris.len() as u32).to_le_bytes())?;
 
-    for t in tris {
-        for val in t.normal.into_iter().chain(t.v0).chain(t.v1).chain(t.v2) {
-            w.write_all(&val.to_le_bytes())?;
+    let cell_normals = poly.cell_data.active_normals_array();
+    // Fast path: pure triangle mesh without strips
+    if poly.strips.is_empty()
+        && let Some(tris) = poly.polys.as_triangles()
+    {
+        let n_pts = poly.points.len();
+        let valid_count = tris
+            .iter()
+            .filter(|&&[a, b, c]| (a as usize) < n_pts && (b as usize) < n_pts && (c as usize) < n_pts)
+            .count();
+        w.write_all(&(valid_count as u32).to_le_bytes())?;
+        let mut rec = [0u8; 50];
+        for (cell_idx, &[a, b, c]) in tris.iter().enumerate() {
+            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            if ia >= n_pts || ib >= n_pts || ic >= n_pts {
+                continue;
+            }
+            let v0 = poly.points[ia];
+            let v1 = poly.points[ib];
+            let v2 = poly.points[ic];
+            let normal = cell_normals
+                .and_then(|arr| {
+                    if cell_idx < arr.num_tuples() && arr.num_components >= 3 {
+                        let base = cell_idx * arr.num_components;
+                        Some([
+                            arr.data.get_f64(base) as f32,
+                            arr.data.get_f64(base + 1) as f32,
+                            arr.data.get_f64(base + 2) as f32,
+                        ])
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| triangle_normal(v0, v1, v2));
+            rec[0..4].copy_from_slice(&normal[0].to_le_bytes());
+            rec[4..8].copy_from_slice(&normal[1].to_le_bytes());
+            rec[8..12].copy_from_slice(&normal[2].to_le_bytes());
+            rec[12..16].copy_from_slice(&v0[0].to_le_bytes());
+            rec[16..20].copy_from_slice(&v0[1].to_le_bytes());
+            rec[20..24].copy_from_slice(&v0[2].to_le_bytes());
+            rec[24..28].copy_from_slice(&v1[0].to_le_bytes());
+            rec[28..32].copy_from_slice(&v1[1].to_le_bytes());
+            rec[32..36].copy_from_slice(&v1[2].to_le_bytes());
+            rec[36..40].copy_from_slice(&v2[0].to_le_bytes());
+            rec[40..44].copy_from_slice(&v2[1].to_le_bytes());
+            rec[44..48].copy_from_slice(&v2[2].to_le_bytes());
+            w.write_all(&rec)?;
         }
-        w.write_all(&0u16.to_le_bytes())?;
+        w.flush()?;
+        return Ok(());
+    }
+
+    let tris = collect_stl_triangles(poly);
+    w.write_all(&(tris.len() as u32).to_le_bytes())?;
+    let mut rec = [0u8; 50];
+    for t in tris {
+        rec[0..4].copy_from_slice(&t.normal[0].to_le_bytes());
+        rec[4..8].copy_from_slice(&t.normal[1].to_le_bytes());
+        rec[8..12].copy_from_slice(&t.normal[2].to_le_bytes());
+        rec[12..16].copy_from_slice(&t.v0[0].to_le_bytes());
+        rec[16..20].copy_from_slice(&t.v0[1].to_le_bytes());
+        rec[20..24].copy_from_slice(&t.v0[2].to_le_bytes());
+        rec[24..28].copy_from_slice(&t.v1[0].to_le_bytes());
+        rec[28..32].copy_from_slice(&t.v1[1].to_le_bytes());
+        rec[32..36].copy_from_slice(&t.v1[2].to_le_bytes());
+        rec[36..40].copy_from_slice(&t.v2[0].to_le_bytes());
+        rec[40..44].copy_from_slice(&t.v2[1].to_le_bytes());
+        rec[44..48].copy_from_slice(&t.v2[2].to_le_bytes());
+        w.write_all(&rec)?;
     }
     w.flush()?;
     Ok(())

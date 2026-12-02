@@ -442,7 +442,7 @@ fn pick_polydata_surface(
             .map(|s| s.len().saturating_sub(2))
             .sum::<usize>();
 
-    let test_poly = |pi: usize, p: &Vec<u32>, limit_t: f32| -> Option<PolyTriHit> {
+    let test_poly = |pi: usize, p: &[u32], limit_t: f32| -> Option<PolyTriHit> {
         if p.len() < 3 {
             return None;
         }
@@ -542,11 +542,9 @@ fn pick_polydata_surface(
     };
 
     let best_hit = if total_est_tris > PARALLEL_TRI_THRESHOLD {
-        let poly_best = poly
-            .polys
-            .par_iter()
-            .enumerate()
-            .filter_map(|(pi, p)| test_poly(pi, p, max_t))
+        let poly_best = (0..poly.polys.len())
+            .into_par_iter()
+            .filter_map(|pi| test_poly(pi, &poly.polys[pi], max_t))
             .reduce_with(&pick_closer);
         let strip_best = poly
             .strips

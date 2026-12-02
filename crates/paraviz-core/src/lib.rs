@@ -12,8 +12,8 @@ pub use array::{ArrayData, DataArray, ScalarType};
 pub use cell::CellType;
 pub use colormap::{ColorMap, ColorMapPreset, OpacityPoint, TransferFunction};
 pub use dataset::{
-    BoundingBox, DataSet, ImageData, MultiBlockDataSet, PolyData, RectilinearGrid, StructuredGrid,
-    UnstructuredGrid,
+    BoundingBox, CellList, DataSet, ImageData, MultiBlockDataSet, PolyData, RectilinearGrid,
+    StructuredGrid, UnstructuredGrid,
 };
 pub use field::{AttributeAssociation, FieldData};
 pub use pipeline::{

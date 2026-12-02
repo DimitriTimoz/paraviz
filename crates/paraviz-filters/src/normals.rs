@@ -71,7 +71,7 @@ impl GenerateNormalsFilter {
         }
 
         // Convert triangle strips into explicit triangles if present so normals cover them too.
-        let mut polys = pd.polys.clone();
+        let mut polys: Vec<Vec<u32>> = pd.polys.iter().map(|p| p.to_vec()).collect();
         let mut strips_converted = false;
         if !pd.strips.is_empty() {
             strips_converted = true;
@@ -129,7 +129,7 @@ impl GenerateNormalsFilter {
                 points: pd.points.clone(),
                 verts: pd.verts.clone(),
                 lines: pd.lines.clone(),
-                polys,
+                polys: polys.into(),
                 strips: if strips_converted {
                     Vec::new()
                 } else {
@@ -178,7 +178,7 @@ impl GenerateNormalsFilter {
         let mut out_normals: Vec<[f32; 3]> = Vec::with_capacity(n_pts);
         let mut vertex_remap: Vec<u32> = vec![u32::MAX; n_pts];
 
-        let mut new_polys: Vec<Vec<u32>> = polys.clone();
+        let mut new_polys: Vec<Vec<u32>> = polys.iter().map(|p| p.to_vec()).collect();
 
         for (v_idx, occurrences) in vert_to_polys.iter().enumerate() {
             if occurrences.is_empty() {
@@ -302,7 +302,7 @@ impl GenerateNormalsFilter {
             points: new_points,
             verts: new_verts,
             lines: new_lines,
-            polys: new_polys,
+            polys: new_polys.into(),
             strips: if strips_converted {
                 Vec::new()
             } else {

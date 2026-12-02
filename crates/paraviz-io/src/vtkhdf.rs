@@ -348,7 +348,7 @@ fn read_poly_data(group: &Group, target_time: Option<f64>) -> Result<PolyData> {
                 }
             }
             1 => poly.lines = prim_data.cells,
-            2 => poly.polys = prim_data.cells,
+            2 => poly.polys = prim_data.cells.into(),
             3 => poly.strips = prim_data.cells,
             _ => unreachable!(),
         }

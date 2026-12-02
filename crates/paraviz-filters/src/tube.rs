@@ -269,7 +269,7 @@ fn build_tube_for_polyline(
 
     Some(PolyData {
         points: out_points,
-        polys,
+        polys: polys.into(),
         point_data: pdata,
         ..Default::default()
     })

@@ -39,7 +39,7 @@ fn core_extended_scalar_types_cell_types_and_ear_clipping() {
             [1.0, 2.0, 0.0],
             [0.0, 2.0, 0.0],
         ],
-        polys: vec![vec![0, 1, 2, 3, 4, 5]],
+        polys: vec![vec![0, 1, 2, 3, 4, 5]].into(),
         ..Default::default()
     };
     let tris = pd.triangulate();

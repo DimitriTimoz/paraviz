@@ -279,7 +279,7 @@ fn clip_polydata(
         let mut polys = Vec::new();
         for poly in &pd.polys {
             if poly.iter().any(|&v| vals[v as usize] >= 0.0) {
-                polys.push(poly.clone());
+                polys.push(poly);
             }
         }
         let mut lines = Vec::new();
@@ -298,14 +298,14 @@ fn clip_polydata(
             points: pd.points.clone(),
             verts,
             lines,
-            polys,
+            polys: polys.into(),
             point_data: pd.point_data.clone(),
             ..Default::default()
         });
     }
 
     let mut cache = EdgeCache::new(&pd.points, &vals);
-    let mut out_polys: Vec<Vec<u32>> = Vec::new();
+    let mut out_polys = paraviz_core::CellList::new();
     let mut out_lines: Vec<Vec<u32>> = Vec::new();
     let out_verts: Vec<u32> = pd
         .verts
@@ -315,27 +315,12 @@ fn clip_polydata(
         .collect();
 
     // Sutherland-Hodgman polygon clipping against f(p) >= 0.
-    let tris_or_polys: Vec<Vec<u32>> = if pd.strips.is_empty() {
-        pd.polys.clone()
-    } else {
-        let mut combined = pd.polys.clone();
-        for strip in &pd.strips {
-            for k in 0..strip.len().saturating_sub(2) {
-                if k % 2 == 0 {
-                    combined.push(vec![strip[k], strip[k + 1], strip[k + 2]]);
-                } else {
-                    combined.push(vec![strip[k + 1], strip[k], strip[k + 2]]);
-                }
-            }
-        }
-        combined
-    };
-
-    for poly in &tris_or_polys {
+    let mut output = Vec::with_capacity(8);
+    let mut clip_one = |poly: &[u32]| {
         if poly.len() < 3 {
-            continue;
+            return;
         }
-        let mut output = Vec::with_capacity(poly.len() + 2);
+        output.clear();
         let n = poly.len();
         for i in 0..n {
             let cur = poly[i] as usize;
@@ -360,7 +345,19 @@ fn clip_polydata(
                 output.pop();
             }
             if output.len() >= 3 {
-                out_polys.push(output);
+                out_polys.push(&output);
+            }
+        }
+    };
+    for poly in &pd.polys {
+        clip_one(poly);
+    }
+    for strip in &pd.strips {
+        for k in 0..strip.len().saturating_sub(2) {
+            if k % 2 == 0 {
+                clip_one(&[strip[k], strip[k + 1], strip[k + 2]]);
+            } else {
+                clip_one(&[strip[k + 1], strip[k], strip[k + 2]]);
             }
         }
     }

@@ -282,17 +282,91 @@ fn append_indexed_poly(
     indices: &mut Vec<u32>,
     range: &mut Option<(f64, f64)>,
 ) {
+    let (scalars, is_cell, color_override) =
+        resolve_block_coloring(&poly.point_data, &poly.cell_data, color_by, block_override);
+    if let Some(sc) = &scalars {
+        merge_range(range, compute_finite_range(sc));
+    }
+    if !is_cell
+        && poly.strips.is_empty()
+        && let Some(tris) = poly.polys.as_triangles()
+        && let Some(normals_arr) = poly
+            .point_data
+            .active_normals_array()
+            .filter(|arr| arr.num_tuples() == poly.points.len() && arr.num_components == 3)
+    {
+        if tris.is_empty() {
+            return;
+        }
+        let n_pts = poly.points.len();
+        let base_v = geom.len() as u32;
+        if let paraviz_core::ArrayData::F32(nf) = &normals_arr.data {
+            let normals: &[[f32; 3]] = bytemuck::cast_slice(nf);
+            if n_pts >= PARALLEL_THRESHOLD {
+                let new_geom: Vec<SurfaceGeomVertex> = poly
+                    .points
+                    .par_iter()
+                    .zip(normals.par_iter())
+                    .map(|(&position, &normal)| SurfaceGeomVertex {
+                        position,
+                        normal,
+                        color_override,
+                    })
+                    .collect();
+                geom.extend(new_geom);
+            } else {
+                geom.reserve(n_pts);
+                for (&position, &normal) in poly.points.iter().zip(normals.iter()) {
+                    geom.push(SurfaceGeomVertex {
+                        position,
+                        normal,
+                        color_override,
+                    });
+                }
+            }
+        } else {
+            geom.reserve(n_pts);
+            for (i, &position) in poly.points.iter().enumerate() {
+                geom.push(SurfaceGeomVertex {
+                    position,
+                    normal: normals_arr.get_vec3(i),
+                    color_override,
+                });
+            }
+        }
+        if let Some(sc) = &scalars {
+            scalars_out.reserve(n_pts);
+            let copy_len = sc.len().min(n_pts);
+            scalars_out.extend_from_slice(&sc[..copy_len]);
+            scalars_out.resize(scalars_out.len() + (n_pts - copy_len), 0.0);
+        } else {
+            scalars_out.resize(scalars_out.len() + n_pts, 0.0);
+        }
+        indices.reserve(tris.len() * 3);
+        if base_v == 0
+            && tris
+                .iter()
+                .all(|&[a, b, c]| (a as usize) < n_pts && (b as usize) < n_pts && (c as usize) < n_pts)
+        {
+            indices.extend_from_slice(poly.polys.connectivity());
+        } else {
+            for &[a, b, c] in tris {
+                if (a as usize) < n_pts && (b as usize) < n_pts && (c as usize) < n_pts {
+                    indices.push(base_v + a);
+                    indices.push(base_v + b);
+                    indices.push(base_v + c);
+                }
+            }
+        }
+        return;
+    }
+
     let tris_with_cell = collect_poly_tris_with_cell(poly);
     if tris_with_cell.is_empty() {
         return;
     }
 
     let normals = resolve_poly_normals(poly, &tris_with_cell);
-    let (scalars, is_cell, color_override) =
-        resolve_block_coloring(&poly.point_data, &poly.cell_data, color_by, block_override);
-    if let Some(sc) = &scalars {
-        merge_range(range, compute_finite_range(sc));
-    }
 
     let n_pts = poly.points.len();
     if !is_cell {

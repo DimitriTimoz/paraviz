@@ -291,7 +291,7 @@ pub fn read_vtk_legacy_bytes(bytes: &[u8]) -> Result<DataSet> {
                             }
                         }
                         "LINES" => p.lines = cells,
-                        "POLYGONS" => p.polys = cells,
+                        "POLYGONS" => p.polys = cells.into(),
                         "TRIANGLE_STRIPS" => p.strips = cells,
                         _ => {}
                     }
@@ -1118,23 +1118,23 @@ pub fn write_vtk_legacy_with_format(
             write_points(&mut w, &poly.points, format)?;
             if !poly.verts.is_empty() {
                 writeln!(w, "VERTICES {} {}", poly.verts.len(), poly.verts.len() * 2)?;
-                let vert_cells: Vec<Vec<u32>> = poly.verts.iter().map(|&v| vec![v]).collect();
-                write_cell_lists(&mut w, &vert_cells, format)?;
+                let vert_cells: Vec<[u32; 1]> = poly.verts.iter().map(|&v| [v]).collect();
+                write_cell_lists(&mut w, vert_cells.iter().map(|c| c.as_slice()), format)?;
             }
             if !poly.lines.is_empty() {
                 let total: usize = poly.lines.iter().map(|l| 1 + l.len()).sum();
                 writeln!(w, "LINES {} {}", poly.lines.len(), total)?;
-                write_cell_lists(&mut w, &poly.lines, format)?;
+                write_cell_lists(&mut w, poly.lines.iter().map(Vec::as_slice), format)?;
             }
             if !poly.polys.is_empty() {
                 let total: usize = poly.polys.iter().map(|p| 1 + p.len()).sum();
                 writeln!(w, "POLYGONS {} {}", poly.polys.len(), total)?;
-                write_cell_lists(&mut w, &poly.polys, format)?;
+                write_cell_lists(&mut w, poly.polys.iter(), format)?;
             }
             if !poly.strips.is_empty() {
                 let total: usize = poly.strips.iter().map(|s| 1 + s.len()).sum();
                 writeln!(w, "TRIANGLE_STRIPS {} {}", poly.strips.len(), total)?;
-                write_cell_lists(&mut w, &poly.strips, format)?;
+                write_cell_lists(&mut w, poly.strips.iter().map(Vec::as_slice), format)?;
             }
             write_field_data_top(&mut w, &poly.field_data, format)?;
             write_attribute_section(
@@ -1161,7 +1161,7 @@ pub fn write_vtk_legacy_with_format(
                 .collect();
             let total: usize = cells.iter().map(|c| 1 + c.len()).sum();
             writeln!(w, "CELLS {} {}", cells.len(), total)?;
-            write_cell_lists(&mut w, &cells, format)?;
+            write_cell_lists(&mut w, cells.iter().map(Vec::as_slice), format)?;
             writeln!(w, "CELL_TYPES {}", ug.cell_types.len())?;
             let ct_ids: Vec<i32> = ug.cell_types.iter().map(|ct| ct.vtk_id() as i32).collect();
             write_i32_slice(&mut w, &ct_ids, 1, format)?;
@@ -1200,9 +1200,9 @@ fn write_points(w: &mut impl Write, points: &[[f32; 3]], format: VtkLegacyFormat
     write_f32_slice(w, &flat, 3, format)
 }
 
-fn write_cell_lists(
+fn write_cell_lists<'a>(
     w: &mut impl Write,
-    cells: &[Vec<u32>],
+    cells: impl IntoIterator<Item = &'a [u32]>,
     format: VtkLegacyFormat,
 ) -> Result<()> {
     match format {
@@ -1216,11 +1216,19 @@ fn write_cell_lists(
             }
         }
         VtkLegacyFormat::Binary => {
+            let mut buf = Vec::with_capacity(64 * 1024);
             for c in cells {
-                w.write_all(&(c.len() as i32).to_be_bytes())?;
+                buf.extend_from_slice(&(c.len() as i32).to_be_bytes());
                 for &idx in c {
-                    w.write_all(&(idx as i32).to_be_bytes())?;
+                    buf.extend_from_slice(&(idx as i32).to_be_bytes());
                 }
+                if buf.len() >= 60 * 1024 {
+                    w.write_all(&buf)?;
+                    buf.clear();
+                }
+            }
+            if !buf.is_empty() {
+                w.write_all(&buf)?;
             }
             writeln!(w)?;
         }

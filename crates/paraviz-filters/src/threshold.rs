@@ -157,7 +157,7 @@ impl ThresholdFilter {
         let arr = self.resolve_array(&pd.point_data, &pd.cell_data)?;
         let mut verts = Vec::new();
         let mut lines = Vec::new();
-        let mut polys = Vec::new();
+        let mut polys = paraviz_core::CellList::new();
         let mut strips = Vec::new();
         let mut kept_cell_indices = Vec::new();
         let mut cell_idx = 0usize;
@@ -178,7 +178,7 @@ impl ThresholdFilter {
         }
         for poly in &pd.polys {
             if self.cell_passes(arr, cell_idx, poly) {
-                polys.push(poly.clone());
+                polys.push(poly);
                 kept_cell_indices.push(cell_idx);
             }
             cell_idx += 1;
