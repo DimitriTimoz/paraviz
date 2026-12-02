@@ -831,6 +831,7 @@ dependencies = [
  "paraviz-io",
  "paraviz-render",
  "paraviz-sources",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",

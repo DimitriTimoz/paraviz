@@ -216,7 +216,7 @@ impl ParaVizApp {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.filter_menu_search)
-                            .hint_text("Search 39 filters...")
+                            .hint_text("Search filters...")
                             .desired_width(170.0),
                     );
                     if !self.filter_menu_search.is_empty() && ui.small_button("×").clicked() {
@@ -1437,6 +1437,12 @@ fn filter_menu_catalog() -> Vec<FilterMenuEntry> {
             true,
             FilterConfig::Contour(ContourFilter::default()),
         ),
+        f(
+            "Contour (Auto)",
+            "Extraction & Slicing",
+            true,
+            FilterConfig::ContourAuto(ContourFilter::default()),
+        ),
         FilterMenuEntry {
             label: "GPU Compute Contour (WebGPU)...",
             category: "Extraction & Slicing",
@@ -1674,7 +1680,7 @@ mod tests {
     #[test]
     fn filter_menu_catalog_covers_all_filters_with_valid_categories() {
         let entries = filter_menu_catalog();
-        assert_eq!(entries.len(), 39);
+        assert_eq!(entries.len(), 40);
         let mut seen = HashSet::new();
         for e in &entries {
             assert!(

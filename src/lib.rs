@@ -55,6 +55,7 @@ pub use paraviz_io as io;
 pub use paraviz_render as render;
 pub use paraviz_sources as sources;
 
+pub mod auto_contour;
 pub mod demos;
 pub mod embedded_source;
 #[cfg(not(target_arch = "wasm32"))]

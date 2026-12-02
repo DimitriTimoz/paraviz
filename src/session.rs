@@ -194,6 +194,7 @@ impl SourceConfig {
 pub enum FilterConfig {
     ExtractSurface(ExtractSurface),
     Contour(ContourFilter),
+    ContourAuto(ContourFilter),
     Slice(SliceFilter),
     Clip(ClipFilter),
     Threshold(ThresholdFilter),
@@ -237,6 +238,7 @@ impl FilterConfig {
         match self {
             Self::ExtractSurface(_) => "ExtractSurface",
             Self::Contour(_) => "Contour",
+            Self::ContourAuto(_) => "ContourAuto",
             Self::Slice(_) => "Slice",
             Self::Clip(_) => "Clip",
             Self::Threshold(_) => "Threshold",
@@ -280,6 +282,10 @@ impl FilterConfig {
         match self {
             Self::ExtractSurface(f) => Box::new(f.clone()),
             Self::Contour(f) => Box::new(f.clone()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::ContourAuto(f) => Box::new(crate::auto_contour::AutoContourFilter::new(f.clone())),
+            #[cfg(target_arch = "wasm32")]
+            Self::ContourAuto(f) => Box::new(f.clone()),
             Self::Slice(f) => Box::new(f.clone()),
             Self::Clip(f) => Box::new(f.clone()),
             Self::Threshold(f) => Box::new(f.clone()),

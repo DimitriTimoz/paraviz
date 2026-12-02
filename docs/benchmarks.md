@@ -116,6 +116,91 @@ active scalar field. Generate the dense fixture with
 The Isabel fixture is the SDRBench Float32 `CLOUD` field at frame 48 wrapped
 in uncompressed VTK ImageData.
 
+## Local Contour matrix and calibration
+
+`benchmark_contour_matrix.py` starts both engines on the same host, uses
+identical VTI bytes, point fields and isovalues, and reverses the order of
+workloads and configurations in the second pass. For each requested CPU
+budget it tests ParaViz Rayon, single-process ParaView TBB, and every MPI
+factorization of that budget. WebGPU is a separate accelerator result. Seven
+recorded trials after two warm-ups in each pass give 14 observations per
+configuration. Startup, file loading, rendering and client aggregation are
+outside the timed interval. ParaViz GPU samples include upload, readback and
+assembly. MPI samples take the maximum rank time after a start barrier and
+end at a collection of local meshes.
+
+The report records fixture and executable hashes, worker counts, raw trials,
+and geometry. MPI rank-owned cell extents must be disjoint and cover the
+volume. Geometry checks remove halo triangles using those owned extents and
+verify that owned geometry matches the serial-rank VTK output. Raw per-rank
+counts remain available. Cross-engine candidates must agree within 1% in
+triangle count, 0.5% in area, and a bounds tolerance of 10⁻⁵ times the
+largest axis span (with a unit minimum). These checks establish comparability
+for the benchmark. Mesh triangulation and normals can differ between engines.
+
+### Recorded six-workload sweep
+
+Apple M1, 16 GiB, macOS 26.2, ParaViz with indexed GPU contour
+(`1ab7f6c`), and ParaView 6.2.1 / VTK 9.7.2. Each workload used eight Rayon
+budgets, 20 ParaView TBB/MPI configurations, and WebGPU. The two passes
+recorded 2,436 observations, with all configurations passing the geometry
+checks. Times below are pooled medians in milliseconds.
+
+| Workload | Rayon 1 | TBB 1 | Rayon 8 | TBB 8 | WebGPU | Best local MPI in this sweep |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sphere 97³ | 4.89 | 10.65 | 2.48 | 10.81 | 3.36 | 5.99 (3 × 2) |
+| Waves 97³ | 19.96 | 27.41 | 15.13 | 27.54 | 9.20 | 13.67 (8 × 1) |
+| Sphere 193³ | 34.39 | 76.42 | 12.26 | 77.35 | 25.04 | 34.47 (8 × 1) |
+| Waves 193³ | 96.28 | 148.39 | 59.20 | 145.92 | 46.85 | 76.57 (8 × 1) |
+| Waves 257³ | 190.06 | 301.12 | 108.27 | 296.41 | 84.30 | 161.78 (7 × 1) |
+| Isabel CLOUD | 180.26 | 333.35 | 85.29 | 328.65 | 86.53 | 182.09 (6 × 1) |
+
+The [complete matrix](benchmark-data/contour-matrix-m1.json.gz) includes samples
+for every rank and configuration, including intermediate CPU budgets. Results
+depend on workload, scheduling and session conditions. In particular, the
+earlier independent MPI reference under **Indexed GPU contour on Apple M1**
+measured substantially lower times on the two large inputs. The differences
+between sessions rule out a general speedup claim against ParaView MPI.
+
+An independent repeat with a fresh process for each workload and configuration
+confirmed the variability. With a budget of eight CPU workers, dense waves
+measured 110.40 ms on Rayon, 85.81 ms on WebGPU, and 151.37 ms for the fastest
+MPI configuration (8 × 1). Isabel measured 91.74 ms on Rayon, 85.92 ms on
+WebGPU, and 186.85 ms for MPI (8 × 1). The small CPU/GPU preference on Isabel
+changed between the two experiments. The longer, multi-workload sweep is the
+input to the installed calibration. [Independent raw samples](benchmark-data/contour-matrix-dedicated-m1.json.gz)
+
+### Reproduce and install the calibration
+
+```bash
+cargo build --locked --release --example benchmark_gpu_contour
+python3 examples/benchmark_compare.py fixtures /tmp/contour-inputs --sizes 97 193 257
+# PV_CONTENTS is the Contents directory of the local ParaView MPI distribution.
+python3 examples/benchmark_contour_matrix.py \
+  --paraviz target/release/examples/benchmark_gpu_contour \
+  --pvbatch "$PV_CONTENTS/bin/pvbatch" --mpiexec "$PV_CONTENTS/bin/mpiexec" \
+  --budgets 1 2 3 4 5 6 7 8 \
+  --case sphere-97 /tmp/contour-inputs/sphere-97.vti scalar 0.503 \
+  --case waves-257 /tmp/contour-inputs/waves-257.vti scalar 0.52 \
+  --output /tmp/contour-matrix.json
+python3 examples/contour_matrix/calibrate.py /tmp/contour-matrix.json \
+  target/release/examples/benchmark_gpu_contour ~/.config/paraviz/contour-profile.json
+```
+
+Run calibration locally for the actual CPU and GPU, and restart ParaViz to
+load it. `PARAVIZ_CONTOUR_PROFILE` overrides the profile path. Desktop
+**Contour (Auto)**, `--filter contour-auto:<value>`, Rust
+`FilterConfig::ContourAuto`, and the low-level Python session filter
+`ContourAuto` use the profile. ParaView is needed only for the comparison.
+
+Auto looks for a measured workload with similar grid dimensions and sampled
+isovalue-crossing density. The CPU choice respects the available Rayon
+worker budget. GPU needs a measured advantage beyond the 5% / 0.1 ms
+margin. The first request runs on CPU while the GPU pipeline is prepared
+for following requests. The regular CPU filter handles uncalibrated
+workloads, incompatible inputs, unavailable GPUs and browser execution.
+Use explicit CPU Contour to keep CPU-specific mesh ordering and normals.
+
 ## Reproduce the comparison
 
 Use an environment with NumPy and an installed ParaViz wheel. Point `PVPYTHON` to the ParaView executable and use separate interpreters to keep the packages with the shared `paraview` name isolated. For an older ParaViz revision, build its wheel and run this same script against it.

@@ -86,6 +86,7 @@ For every underlying `ActorStyle`, `SceneSettings`, `Camera`, `ScalarBarConfig`,
 | `update_source_cfg(id, cfg)` / `update_filter_cfg(id, cfg)` | Mutate a configurable node and invalidate downstream caches |
 | `seed_evaluated(id, arc_ds, time)` | Populate an already-evaluated dataset into the pipeline cache (for background worker integration) |
 | `gpu_contour(label, input, field_opt, iso)` | Run WebGPU Compute Marching Cubes (`GpuContourEngine`) on an `ImageData` node |
+| `add_filter_cfg(label, input, FilterConfig::ContourAuto(contour))` | Add a Contour pipeline node with local CPU/GPU calibration |
 | `set_time(t)` / `all_time_steps()` | Switch active time step and query source time steps |
 | `prepare_temporal_probe(id, request)?.run()` | Sample a point-data component at fixed world coordinates across the selected pipeline’s time steps. Missing samples are `None` and have an empty value in `to_csv()`. |
 | `evaluate(id)` / `update_visible()` / `update_all()` | Execute demand-driven pipeline nodes |

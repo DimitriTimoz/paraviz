@@ -272,6 +272,7 @@ impl PySession {
         let cfg = match key {
             "ExtractSurface" => FilterConfig::ExtractSurface(ExtractSurface::default()),
             "Contour" => FilterConfig::Contour(ContourFilter::default()),
+            "ContourAuto" => FilterConfig::ContourAuto(ContourFilter::default()),
             "Slice" => FilterConfig::Slice(SliceFilter::default()),
             "Clip" => FilterConfig::Clip(ClipFilter::default()),
             "Threshold" => FilterConfig::Threshold(ThresholdFilter::default()),

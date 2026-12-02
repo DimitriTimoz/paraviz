@@ -33,7 +33,7 @@ The browser opens self-contained VTK Legacy, VTK XML (`.vti`, `.vtp`, `.vtu`, `.
 ### Top Menu & Toolbar
 - **File**: Open File Browser (with `DatasetReader` dropdown), Open by Path, Import Raw 3D Volume (`RawVolumeDescriptor`), Recent Files, Save/Load State `.json`, Export Dataset (`.vtp`, `.vtu`, `.vti`, `.vtk`, `.stl`, `.obj`, `.ply`, `.csv`, `.glb`, standalone WebGL2 `.html`), Save Screenshot `.png`, Export Animation `.gif` (turntable or time-series).
 - **Sources**: All 14 geometric & analytical procedural sources.
-- **Filters**: Searchable **Filters** menu (`Search 39 filters...`) grouped into **Common**, **Extraction & Slicing**, **Flow, Vectors & Warp**, **Mesh & Topology**, **Fields, Probing & Resampling**, **Temporal**, and **All Alphabetical (A-Z)** scrollable submenus — including **GPU Compute Contour (WebGPU)...** (`ImageData`) and **Append Visible Datasets**.
+- **Filters**: Searchable **Filters** menu (`Search filters...`) grouped into **Common**, **Extraction & Slicing**, **Flow, Vectors & Warp**, **Mesh & Topology**, **Fields, Probing & Resampling**, **Temporal**, and **All Alphabetical (A-Z)** scrollable submenus — including **Contour (Auto)**, **GPU Compute Contour (WebGPU)...** (`ImageData`) and **Append Visible Datasets**.
 - **Demos**: Launch any of the 5 built-in `DemoPreset` pipelines (Studio opens with **Swirling Vortex Streamlines + Glyphs**).
 - **View & Quick Bar**:
   - Panels: `Inspector Dock (Tab)`, `Data Drawer`, `Zen Mode (Full Viewport)`.
@@ -162,6 +162,10 @@ cargo run -p paraviz-app -- info mesh.vtkhdf --json
 ```
 
 The JSON form includes the resolved reader, bounds, counts, point/cell/field array metadata and nested blocks. Render errors identify the filter stage when a filter chain fails.
+
+Use `--filter contour-auto:140` for the locally calibrated Contour filter.
+See [local calibration](benchmarks.md#local-contour-matrix-and-calibration) for
+desktop setup and the supported input contract.
 
 ### `convert` — Convert between scientific and 3D formats
 Supported output extensions: `.vtk`, `.vtp`, `.vti`, `.vtu`, `.stl`, `.obj`, `.ply`, `.csv`, `.glb`, `.html`.

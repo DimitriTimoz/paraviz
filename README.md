@@ -115,6 +115,10 @@ paraviz convert mesh.vtu viewer.html
 paraviz render mesh.vtu -o spin.gif --turntable 36
 ```
 
+The desktop **Contour (Auto)** filter and `--filter contour-auto:140` can use a
+[local CPU/GPU calibration](docs/benchmarks.md#local-contour-matrix-and-calibration)
+to select the backend and CPU worker count for each eligible volume.
+
 - [**Headless CLI & GUI Guide**](docs/gui-and-cli.md)
 - [**Rust API & Python Bindings (`paraviz-py`)**](docs/rust-api.md)
 - [**ParaView Python API compatibility (`paraview.simple` shim)**](docs/paraview-python-compat.md) — run existing ParaView Python scripts unmodified: `pip install paraviz` then `from paraview.simple import *`

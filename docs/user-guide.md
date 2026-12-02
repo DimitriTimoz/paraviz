@@ -54,7 +54,7 @@ Open **Demos** in the top menu (or **Help → Demo Gallery**) to generate one of
   - **Save State JSON...** keeps external dataset references. Datasets under the project folder use paths relative to the project, so you can move the folder with its data. When opening a project on desktop, select a replacement if a referenced dataset has moved. Save again to keep the new path.
   - **Save Portable Project...** includes the datasets and every advertised time step in one JSON file. Open it with **Load State JSON...** on desktop or in the browser. The file grows with the size of the dataset and the number of steps, so use referenced projects for large runs.
 - **Sources**: Create any of the 14 procedural geometric & analytical sources (see [Sources Reference](filters-and-sources.md#1-procedural-sources-paraviz-sources)).
-- **Filters**: Searchable **Filters** menu (`Search 39 filters...`) organized into **Common**, categorized submenus (**Extraction & Slicing**, **Flow, Vectors & Warp**, **Mesh & Topology**, **Fields, Probing & Resampling**, **Temporal**), and a scrollable **All Alphabetical (A-Z)** list — including **GPU Compute Contour (WebGPU)...** (`ImageData`) and **Append Visible Datasets**.
+- **Filters**: Searchable **Filters** menu (`Search filters...`) organized into **Common**, categorized submenus (**Extraction & Slicing**, **Flow, Vectors & Warp**, **Mesh & Topology**, **Fields, Probing & Resampling**, **Temporal**), and a scrollable **All Alphabetical (A-Z)** list — including **Contour (Auto)**, **GPU Compute Contour (WebGPU)...** (`ImageData`) and **Append Visible Datasets**.
 - **View**: Toggle **Inspector Dock (`Tab`)**, **Data Drawer**, **Zen Mode (Full Viewport)**, **Viewport Layout** (`1x1 Single`, `1x2 Split Horizontal`, `2x1 Split Vertical`, `2x2 Quad`), **Link Cameras**, **Scalar Color Bar**, **Time Annotation (`Time:`)**, **3D Filter Widgets (`W`)**, **Axes Gizmo (`G`)**, **Bounding Box (`B`)**, **Turntable Spin (`T`)**, **4× MSAA (`M`)**, **Eye-Dome Lighting (`E`)**, camera presets (`Isometric`, `±X`, `±Y`, `±Z`), **Reset Camera (`R`)**, **Focus Selected (`F`)**, and `DarkStudio` / `LightStudio` theme.
 - **Toolbar Quick Controls**: Time-step transport (`Play/Pause` via `Space`, previous/next step, active `Time` selector), `1x1` / `1x2` / `2x1` / `2x2` layout buttons, **Link Cameras** toggle, **Scalar Color Bar** & **Time:** badge toggles, and interaction modes (`1` Orbit, `2` Pick, `3` Ruler).
 
@@ -154,7 +154,7 @@ For detailed API field behavior see [Rendering & Scene Parameters](rendering-and
 
 ### Workflow A: Isosurfaces, Slices & Crisp Edges
 1. Open a volumetric grid (e.g. `.vti`, `.vtkhdf`, `.nii.gz`) or add **Sources → Wavelet**.
-2. Choose **Filters → Contour** (`ContourFilter`: set `field_name`, `iso_values`, `compute_normals`, `merge_vertices`) or **Filters → GPU Compute Contour (WebGPU)...** (`GpuContourEngine` directly on `ImageData`).
+2. Choose **Filters → Contour** for the CPU filter, **Contour (Auto)** for locally calibrated CPU/GPU selection, or **GPU Compute Contour (WebGPU)...** for explicit GPU execution on `ImageData`. The two pipeline filters expose the scalar field, isovalues, normals and vertex merging.
 3. Select the parent source again and add **Filters → Slice** (`SliceFilter`: use `X`/`Y`/`Z`/`Center` snap buttons or toggle `crinkle` for uncut cells).
 4. In **Display**, set **Representation** to `SurfaceWithEdges` and adjust `Edge Width` / `Edge Color` (zero Z-fighting via single-pass barycentric shader).
 

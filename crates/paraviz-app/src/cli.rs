@@ -86,7 +86,7 @@ RENDER OPTIONS:
     --time-annotation         Composite Time: annotation badge onto PNG/GIF output
     --turntable <frames>      Render a 360-degree turntable sequence (or animated .gif if -o ends in .gif)
     --gif-delay <ms>          Frame delay in milliseconds when exporting animated .gif (default: 60)
-    --filter <spec>           Chain filter(s): contour:<v> | decimate:<r> | smooth |
+    --filter <spec>           Chain filter(s): contour:<v> | contour-auto:<v> | decimate:<r> | smooth |
                               triangulate | normals | edges | resample:<n> | isovolume:<lo>,<hi>
 
 ISSUES & FEEDBACK:
@@ -792,8 +792,9 @@ pub fn run_headless_command(cmd: CliCommand) -> Result<(), Box<dyn std::error::E
 
 fn parse_cli_filter(spec: &str) -> Result<FilterConfig, String> {
     let (kind, arg) = spec.split_once(':').unwrap_or((spec, ""));
-    match kind.to_ascii_lowercase().as_str() {
-        "contour" => {
+    let kind = kind.to_ascii_lowercase();
+    match kind.as_str() {
+        "contour" | "contour-auto" => {
             let vals: Vec<f64> = arg
                 .split(',')
                 .filter(|s| !s.is_empty())
@@ -802,10 +803,15 @@ fn parse_cli_filter(spec: &str) -> Result<FilterConfig, String> {
             if vals.is_empty() {
                 return Err("contour filter requires at least one value, e.g. --filter contour:120".into());
             }
-            Ok(FilterConfig::Contour(ContourFilter {
+            let contour = ContourFilter {
                 iso_values: vals,
                 ..Default::default()
-            }))
+            };
+            Ok(if kind == "contour-auto" {
+                FilterConfig::ContourAuto(contour)
+            } else {
+                FilterConfig::Contour(contour)
+            })
         }
         "decimate" => {
             let r: f32 = if arg.is_empty() {

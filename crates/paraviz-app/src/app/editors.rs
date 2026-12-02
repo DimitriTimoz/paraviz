@@ -478,7 +478,7 @@ pub(super) fn edit_filter_config(
                 .checkbox(&mut f.compute_normals, "Compute Normals")
                 .changed();
         }
-        FilterConfig::Contour(f) => {
+        FilterConfig::Contour(f) | FilterConfig::ContourAuto(f) => {
             changed |= array_picker_combo(
                 ui,
                 "contour_field",

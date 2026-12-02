@@ -1205,7 +1205,7 @@ impl ParaVizApp {
                 .map(|a| a.name.clone());
 
             match &mut cfg {
-                FilterConfig::Contour(f) => {
+                FilterConfig::Contour(f) | FilterConfig::ContourAuto(f) => {
                     if let Some((name, (mn, mx))) = active_scalar {
                         f.field_name = name;
                         f.iso_values = vec![(mn + mx) * 0.5];
