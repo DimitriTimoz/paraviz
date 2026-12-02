@@ -391,11 +391,13 @@ pub(super) fn edit_source_config(ui: &mut egui::Ui, cfg: &mut SourceConfig) -> b
                 *cfg = SourceConfig::FileWithReader {
                     path: p.clone(),
                     reader: selected,
+                    point_arrays: None,
+                    cell_arrays: None,
                 };
                 changed = true;
             }
         }
-        SourceConfig::FileWithReader { path: p, reader } => {
+        SourceConfig::FileWithReader { path: p, reader, .. } => {
             ui.label(format!("Path: {}", p.display()));
             let active_label = if *reader == paraviz::io::DatasetReader::Auto {
                 paraviz::io::detect_reader(p)

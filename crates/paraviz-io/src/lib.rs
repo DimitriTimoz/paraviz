@@ -82,10 +82,13 @@ pub use vtk_legacy::VtkLegacyFormat;
 pub use vtk_xml::{read_pvd_series, write_pvd_series, VtkXmlFormat};
 pub use vtkhdf::{inspect_vtkhdf_time_steps, read_vtkhdf, read_vtkhdf_at_time};
 pub use x3d::read_x3d;
-pub use xdmf::{inspect_xdmf_time_steps, read_xdmf, read_xdmf_at_time};
+pub use xdmf::{
+    inspect_xdmf_time_steps, read_xdmf, read_xdmf_at_time, read_xdmf_at_time_with_selection,
+    read_xdmf_with_selection,
+};
 pub use patch_hdf5::read_patch_hdf5;
 
-use paraviz_core::{DataSet, PipelineError, PipelineInfo, Source};
+use paraviz_core::{DataSet, FieldData, PipelineError, PipelineInfo, Source};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
@@ -492,6 +495,97 @@ pub fn read_dataset(path: impl AsRef<Path>) -> Result<DataSet> {
     read_dataset_with_reader(path, DatasetReader::Auto).map(|(ds, _)| ds)
 }
 
+/// Applies a ParaView-style array selection (`PointArrayStatus` / `CellArrayStatus`) to an
+/// already-loaded dataset: keeps only the named point/cell arrays (`None` = keep all) and
+/// clears active-scalar/vector/normal markers that point at removed arrays.
+pub fn filter_dataset_arrays(
+    ds: &mut DataSet,
+    point_arrays: Option<&[String]>,
+    cell_arrays: Option<&[String]>,
+) {
+    fn filter_field(fd: &mut FieldData, selection: Option<&[String]>) {
+        let Some(sel) = selection else { return };
+        let names: Vec<String> = fd.arrays().iter().map(|a| a.name.clone()).collect();
+        for name in names {
+            if !sel.iter().any(|n| n == &name) {
+                fd.remove(&name);
+            }
+        }
+        let names: Vec<String> = fd.arrays().iter().map(|a| a.name.clone()).collect();
+        let kept = |active: Option<String>| active.filter(|n| names.iter().any(|a| a == n));
+        fd.active_scalars = kept(fd.active_scalars.take());
+        fd.active_vectors = kept(fd.active_vectors.take());
+        fd.active_normals = kept(fd.active_normals.take());
+    }
+    match ds {
+        DataSet::PolyData(pd) => {
+            filter_field(&mut pd.point_data, point_arrays);
+            filter_field(&mut pd.cell_data, cell_arrays);
+        }
+        DataSet::ImageData(im) => {
+            filter_field(&mut im.point_data, point_arrays);
+            filter_field(&mut im.cell_data, cell_arrays);
+        }
+        DataSet::RectilinearGrid(rg) => {
+            filter_field(&mut rg.point_data, point_arrays);
+            filter_field(&mut rg.cell_data, cell_arrays);
+        }
+        DataSet::StructuredGrid(sg) => {
+            filter_field(&mut sg.point_data, point_arrays);
+            filter_field(&mut sg.cell_data, cell_arrays);
+        }
+        DataSet::UnstructuredGrid(ug) => {
+            filter_field(&mut ug.point_data, point_arrays);
+            filter_field(&mut ug.cell_data, cell_arrays);
+        }
+        DataSet::MultiBlock(mb) => {
+            for (_, block) in &mut mb.blocks {
+                filter_dataset_arrays(block, point_arrays, cell_arrays);
+            }
+        }
+    }
+}
+
+/// Reads a dataset like [`read_dataset_with_reader`], but only keeps the selected point/cell
+/// arrays (`None` = load all, matching ParaView's `PointArrayStatus` / `CellArrayStatus`).
+/// XDMF skips reading unselected arrays entirely; other formats are post-filtered after loading.
+pub fn read_dataset_with_reader_and_selection(
+    path: impl AsRef<Path>,
+    reader: DatasetReader,
+    point_arrays: Option<Vec<String>>,
+    cell_arrays: Option<Vec<String>>,
+) -> Result<(DataSet, DatasetReader)> {
+    let path = path.as_ref();
+    if !path.exists() {
+        return Err(IoError::MissingFile(path.to_path_buf()));
+    }
+    let resolved = match reader {
+        DatasetReader::Auto => detect_reader(path)?,
+        explicit => explicit,
+    };
+    if resolved == DatasetReader::Xdmf {
+        let buf = path.to_path_buf();
+        let p = point_arrays.clone();
+        let c = cell_arrays.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            xdmf::read_xdmf_with_selection(&buf, p.as_deref(), c.as_deref())
+        }));
+        let ds = match res {
+            Ok(inner) => inner?,
+            Err(_) => {
+                return Err(IoError::Parse(format!(
+                    "XDMF Reader failed unexpectedly while reading '{}' (the file may be incomplete or still being written)",
+                    path.display()
+                )));
+            }
+        };
+        return Ok((ds, resolved));
+    }
+    let (mut ds, resolved) = read_dataset_with_reader(path, reader)?;
+    filter_dataset_arrays(&mut ds, point_arrays.as_deref(), cell_arrays.as_deref());
+    Ok((ds, resolved))
+}
+
 /// Reads a self-contained file from memory. Formats requiring filesystem references
 /// are available through the path-based API.
 pub fn read_dataset_bytes(name: &str, bytes: &[u8]) -> Result<DataSet> {
@@ -629,6 +723,8 @@ pub struct VtkFileSource {
     reader: DatasetReader,
     resolved_reader: Option<DatasetReader>,
     time_steps: Vec<f64>,
+    point_arrays: Option<Vec<String>>,
+    cell_arrays: Option<Vec<String>>,
 }
 
 impl VtkFileSource {
@@ -639,6 +735,17 @@ impl VtkFileSource {
 
     /// Creates a new [`VtkFileSource`] pointing at `path` using an explicit [`DatasetReader`].
     pub fn with_reader(path: impl Into<PathBuf>, reader: DatasetReader) -> Self {
+        Self::with_selection(path, reader, None, None)
+    }
+
+    /// Creates a new [`VtkFileSource`] that only loads the selected point/cell arrays
+    /// (`None` = load all, matching ParaView's `PointArrayStatus` / `CellArrayStatus`).
+    pub fn with_selection(
+        path: impl Into<PathBuf>,
+        reader: DatasetReader,
+        point_arrays: Option<Vec<String>>,
+        cell_arrays: Option<Vec<String>>,
+    ) -> Self {
         let path = path.into();
         let label = path
             .file_name()
@@ -686,6 +793,8 @@ impl VtkFileSource {
             reader,
             resolved_reader,
             time_steps,
+            point_arrays,
+            cell_arrays,
         }
     }
 
@@ -721,8 +830,15 @@ impl Source for VtkFileSource {
             let path = self.path.clone();
             match resolved {
                 Some(DatasetReader::Xdmf) => {
+                    let point_sel = self.point_arrays.clone();
+                    let cell_sel = self.cell_arrays.clone();
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                        xdmf::read_xdmf_at_time(&path, time)
+                        xdmf::read_xdmf_at_time_with_selection(
+                            &path,
+                            time,
+                            point_sel.as_deref(),
+                            cell_sel.as_deref(),
+                        )
                     }));
                     return match res {
                         Ok(inner) => inner.map_err(|e| PipelineError::ExecutionFailed(e.to_string())),
@@ -807,9 +923,14 @@ impl Source for VtkFileSource {
                 _ => {}
             }
         }
-        read_dataset_with_reader(&self.path, self.reader)
-            .map(|(ds, _)| ds)
-            .map_err(|e| PipelineError::ExecutionFailed(e.to_string()))
+        read_dataset_with_reader_and_selection(
+            &self.path,
+            self.reader,
+            self.point_arrays.clone(),
+            self.cell_arrays.clone(),
+        )
+        .map(|(ds, _)| ds)
+        .map_err(|e| PipelineError::ExecutionFailed(e.to_string()))
     }
 }
 
@@ -819,11 +940,23 @@ pub struct PvdSeriesSource {
     path: PathBuf,
     label: String,
     entries: Vec<vtk_xml::PvdFrame>,
+    point_arrays: Option<Vec<String>>,
+    cell_arrays: Option<Vec<String>>,
 }
 
 impl PvdSeriesSource {
     /// Opens a `.pvd` file and indexes its time steps without eagerly loading step datasets.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_selection(path, None, None)
+    }
+
+    /// Opens a `.pvd` file, keeping only the selected point/cell arrays on each loaded step
+    /// (`None` = load all, matching ParaView's `PointArrayStatus` / `CellArrayStatus`).
+    pub fn with_selection(
+        path: impl Into<PathBuf>,
+        point_arrays: Option<Vec<String>>,
+        cell_arrays: Option<Vec<String>>,
+    ) -> Result<Self> {
         let path = path.into();
         let entries = vtk_xml::read_pvd_index(&path)?;
         let label = path
@@ -835,6 +968,8 @@ impl PvdSeriesSource {
             path,
             label,
             entries,
+            point_arrays,
+            cell_arrays,
         })
     }
 
@@ -877,8 +1012,10 @@ impl Source for PvdSeriesSource {
                 self.path.display()
             ))
         })?;
-        frame
+        let mut ds = frame
             .load()
-            .map_err(|e| PipelineError::ExecutionFailed(e.to_string()))
+            .map_err(|e| PipelineError::ExecutionFailed(e.to_string()))?;
+        filter_dataset_arrays(&mut ds, self.point_arrays.as_deref(), self.cell_arrays.as_deref());
+        Ok(ds)
     }
 }

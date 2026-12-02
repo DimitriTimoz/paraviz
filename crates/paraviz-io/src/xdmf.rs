@@ -15,7 +15,7 @@ use paraviz_core::{
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +33,33 @@ pub fn read_xdmf_at_time(path: impl AsRef<Path>, time: f64) -> Result<DataSet> {
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let xml = fs::read_to_string(path)?;
     read_xdmf_str_at_time(&xml, base_dir, Some(time))
+}
+
+/// Reads an XDMF file like [`read_xdmf`], but only loads the selected point/cell arrays
+/// (`None` = load all, matching ParaView's `PointArrayStatus` / `CellArrayStatus`).
+/// Unselected arrays are never read from the HDF5/binary payloads, saving time and memory.
+pub fn read_xdmf_with_selection(
+    path: impl AsRef<Path>,
+    point_arrays: Option<&[String]>,
+    cell_arrays: Option<&[String]>,
+) -> Result<DataSet> {
+    let path = path.as_ref();
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let xml = fs::read_to_string(path)?;
+    read_xdmf_str_with_selection(&xml, base_dir, None, point_arrays, cell_arrays)
+}
+
+/// Reads the time step closest to `time`, loading only the selected point/cell arrays.
+pub fn read_xdmf_at_time_with_selection(
+    path: impl AsRef<Path>,
+    time: f64,
+    point_arrays: Option<&[String]>,
+    cell_arrays: Option<&[String]>,
+) -> Result<DataSet> {
+    let path = path.as_ref();
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let xml = fs::read_to_string(path)?;
+    read_xdmf_str_with_selection(&xml, base_dir, Some(time), point_arrays, cell_arrays)
 }
 
 /// Inspects an XDMF file's XML structure (without loading HDF5/Binary arrays) and returns
@@ -58,6 +85,16 @@ pub fn read_xdmf_str(xml: impl AsRef<str>, base_dir: &Path) -> Result<DataSet> {
 }
 
 fn read_xdmf_str_at_time(xml: &str, base_dir: &Path, target_time: Option<f64>) -> Result<DataSet> {
+    read_xdmf_str_with_selection(xml, base_dir, target_time, None, None)
+}
+
+fn read_xdmf_str_with_selection(
+    xml: &str,
+    base_dir: &Path,
+    target_time: Option<f64>,
+    point_arrays: Option<&[String]>,
+    cell_arrays: Option<&[String]>,
+) -> Result<DataSet> {
     let root = parse_xml_tree(xml, base_dir, 0)?;
     let mut named_items: HashMap<String, XmlNode> = HashMap::new();
     collect_named_data_items(&root, &mut named_items);
@@ -67,6 +104,8 @@ fn read_xdmf_str_at_time(xml: &str, base_dir: &Path, target_time: Option<f64>) -
         root: &root,
         named_items: &named_items,
         hdf5_cache: RefCell::new(HashMap::new()),
+        point_filter: point_arrays.map(|a| a.iter().cloned().collect()),
+        cell_filter: cell_arrays.map(|a| a.iter().cloned().collect()),
     };
 
     // Find all top-level <Grid> elements under <Domain> (or directly under <Xdmf>)
@@ -284,6 +323,8 @@ struct XdmfContext<'a> {
     root: &'a XmlNode,
     named_items: &'a HashMap<String, XmlNode>,
     hdf5_cache: RefCell<HashMap<PathBuf, hdf5_reader::Hdf5File>>,
+    point_filter: Option<HashSet<String>>,
+    cell_filter: Option<HashSet<String>>,
 }
 
 impl<'a> XdmfContext<'a> {
@@ -461,6 +502,20 @@ fn parse_grid_node(
             .attr("AttributeType")
             .or_else(|| attr_node.attr("Type"))
             .unwrap_or("Scalar");
+
+        // ParaView-style array selection: skip unselected point/cell arrays without
+        // touching their DataItem payloads (field/Grid data is always loaded).
+        if center.eq_ignore_ascii_case("Cell")
+            && ctx.cell_filter.as_ref().is_some_and(|set| !set.contains(&name))
+        {
+            continue;
+        }
+        if !center.eq_ignore_ascii_case("Cell")
+            && !center.eq_ignore_ascii_case("Grid")
+            && ctx.point_filter.as_ref().is_some_and(|set| !set.contains(&name))
+        {
+            continue;
+        }
 
         let Some(di) = attr_node.data_items().next() else {
             continue;

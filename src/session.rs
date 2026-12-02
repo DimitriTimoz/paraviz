@@ -108,6 +108,12 @@ pub enum SourceConfig {
     FileWithReader {
         path: PathBuf,
         reader: DatasetReader,
+        /// ParaView `PointArrayStatus`: only these point arrays are loaded (`None` = all).
+        #[serde(default)]
+        point_arrays: Option<Vec<String>>,
+        /// ParaView `CellArrayStatus`: only these cell arrays are loaded (`None` = all).
+        #[serde(default)]
+        cell_arrays: Option<Vec<String>>,
     },
     PvdSeries(PathBuf),
     Embedded(EmbeddedSource),
@@ -165,15 +171,31 @@ impl SourceConfig {
             Self::PointCloud(s) => Box::new(s.clone()),
             Self::File(p) if is_pvd_path(p) => Box::new(PvdSeriesSource::new(p)?),
             Self::File(p) => Box::new(VtkFileSource::new(p)),
-            Self::FileWithReader { path, reader }
-                if matches!(reader, DatasetReader::Auto | DatasetReader::VtkXml)
-                    && is_pvd_path(path) =>
+            Self::FileWithReader {
+                path,
+                reader,
+                point_arrays,
+                cell_arrays,
+            } if matches!(reader, DatasetReader::Auto | DatasetReader::VtkXml)
+                && is_pvd_path(path) =>
             {
-                Box::new(PvdSeriesSource::new(path)?)
+                Box::new(PvdSeriesSource::with_selection(
+                    path,
+                    point_arrays.clone(),
+                    cell_arrays.clone(),
+                )?)
             }
-            Self::FileWithReader { path, reader } => {
-                Box::new(VtkFileSource::with_reader(path, *reader))
-            }
+            Self::FileWithReader {
+                path,
+                reader,
+                point_arrays,
+                cell_arrays,
+            } => Box::new(VtkFileSource::with_selection(
+                path,
+                *reader,
+                point_arrays.clone(),
+                cell_arrays.clone(),
+            )),
             Self::PvdSeries(p) => Box::new(PvdSeriesSource::new(p)?),
             Self::Embedded(source) => {
                 source.validate()?;
@@ -709,7 +731,12 @@ impl ParaViz {
         } else if reader == DatasetReader::Auto {
             SourceConfig::File(path)
         } else {
-            SourceConfig::FileWithReader { path, reader }
+            SourceConfig::FileWithReader {
+                path,
+                reader,
+                point_arrays: None,
+                cell_arrays: None,
+            }
         };
         let label = cfg.default_label();
         self.add_source_cfg(label, cfg)
@@ -735,7 +762,12 @@ impl ParaViz {
         } else if reader == DatasetReader::Auto {
             SourceConfig::File(path)
         } else {
-            SourceConfig::FileWithReader { path, reader }
+            SourceConfig::FileWithReader {
+                path,
+                reader,
+                point_arrays: None,
+                cell_arrays: None,
+            }
         };
         let label = cfg.default_label();
         let src = cfg.build_source()?;

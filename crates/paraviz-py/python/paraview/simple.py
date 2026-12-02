@@ -141,6 +141,48 @@ def _deep_set(d, path, value):
     d[path[-1]] = value
 
 
+def _array_status_names(value):
+    """Normalize a ParaView ArrayStatus value to the list of enabled array names.
+
+    Accepts a single name, a list of names, or ParaView's (name, flag) pair list;
+    pairs with a falsy flag are disabled. Returns None when nothing is selected
+    (meaning "load all arrays").
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [value] if value else None
+    names = []
+    for item in value:
+        if isinstance(item, str):
+            if item:
+                names.append(item)
+        elif isinstance(item, (list, tuple)) and item:
+            flag = item[1] if len(item) >= 2 else 1
+            if flag in (1, True, "1", "true", "True", "on", "On", "ON"):
+                names.append(str(item[0]))
+    return names or None
+
+
+def _make_array_status_prop(cfg_key):
+    """Reader property (PointArrayStatus/CellArrayStatus) -> file source cfg arrays selection."""
+
+    def apply(self, value, inner):
+        names = _array_status_names(value)
+        fr = inner.get("FileWithReader")
+        if fr is None:
+            path = inner.get("File") or inner.get("PvdSeries") or ""
+            fr = {"path": path, "reader": self._reader_variant or "Auto"}
+            inner.clear()
+            inner["FileWithReader"] = fr
+        if names is None:
+            fr.pop(cfg_key, None)
+        else:
+            fr[cfg_key] = names
+
+    return apply
+
+
 # ---------------------------------------------------------------------------
 # Proxy base class
 # ---------------------------------------------------------------------------
@@ -239,6 +281,12 @@ class _Proxy:
     def _set_file(self, value):
         files = [str(f) for f in (value if isinstance(value, (list, tuple)) else [value])]
         files = [f for f in files if f]
+        prev = self._get_cfg()
+        prev_sel = {}
+        if isinstance(prev, dict) and isinstance(prev.get("FileWithReader"), dict):
+            for k in ("point_arrays", "cell_arrays"):
+                if k in prev["FileWithReader"]:
+                    prev_sel[k] = prev["FileWithReader"][k]
         if not files:
             cfg = {"File": ""}
         else:
@@ -252,6 +300,8 @@ class _Proxy:
                 cfg = {"FileWithReader": {"path": first, "reader": self._reader_variant}}
             else:
                 cfg = {"File": first}
+        if prev_sel and isinstance(cfg, dict) and isinstance(cfg.get("FileWithReader"), dict):
+            cfg["FileWithReader"].update(prev_sel)
         _get_session().set_source_cfg_json(self._node_id, _json.dumps(cfg))
         self._props["FileName"] = value
 
@@ -902,6 +952,8 @@ def _make_reader_class(name, variant):
                 "Path": _IGNORE,
                 "TimestepValues": _IGNORE,
                 "Refresh": _IGNORE,
+                "PointArrayStatus": _make_array_status_prop("point_arrays"),
+                "CellArrayStatus": _make_array_status_prop("cell_arrays"),
             },
             "__doc__": f"ParaView-compatible reader proxy (paraviz). Maps to DatasetReader::{variant or 'Auto'}.",
         },

@@ -1291,6 +1291,149 @@ fn xdmf_variants_and_reader_selection() {
 }
 
 #[test]
+fn xdmf_array_selection_skips_unselected_attributes() {
+    use paraviz_io::{read_xdmf, read_xdmf_with_selection};
+
+    let dir = TestDir::new("xdmf_selection");
+    let xdmf = r#"<?xml version="1.0" ?>
+<Xdmf Version="3.0">
+  <Domain>
+    <Grid Name="G" GridType="Uniform">
+      <Topology TopologyType="Triangle" NumberOfElements="1">
+        <DataItem Format="XML" Dimensions="3">0 1 2</DataItem>
+      </Topology>
+      <Geometry GeometryType="XYZ">
+        <DataItem Format="XML" Dimensions="9">0 0 0  1 0 0  0 1 0</DataItem>
+      </Geometry>
+      <Attribute Name="pressure" AttributeType="Scalar" Center="Node">
+        <DataItem Format="XML" Dimensions="3">1 2 3</DataItem>
+      </Attribute>
+      <Attribute Name="Velocity" AttributeType="Vector" Center="Node">
+        <DataItem Format="XML" Dimensions="3 3">1 0 0  0 1 0  0 0 1</DataItem>
+      </Attribute>
+      <Attribute Name="cell_id" AttributeType="Scalar" Center="Cell">
+        <DataItem Format="XML" Dimensions="1">7</DataItem>
+      </Attribute>
+    </Grid>
+  </Domain>
+</Xdmf>"#;
+    let path = dir.file("sel.xdmf");
+    fs::write(&path, xdmf).unwrap();
+
+    // No selection -> everything is loaded (ParaView default).
+    let ds = read_xdmf(&path).unwrap();
+    let ug = ds.as_unstructured_grid().unwrap();
+    assert!(ug.point_data.get("pressure").is_some());
+    assert!(ug.point_data.get("Velocity").is_some());
+    assert!(ug.cell_data.get("cell_id").is_some());
+
+    // Point selection -> Velocity is never read, geometry/topology and cell data intact.
+    let sel_p = vec!["pressure".to_string()];
+    let ds = read_xdmf_with_selection(&path, Some(&sel_p), None).unwrap();
+    let ug = ds.as_unstructured_grid().unwrap();
+    assert!(ug.point_data.get("pressure").is_some());
+    assert!(ug.point_data.get("Velocity").is_none());
+    assert!(ug.cell_data.get("cell_id").is_some());
+    assert_eq!(ug.num_points(), 3);
+    assert_eq!(ug.num_cells(), 1);
+
+    // Point + cell selection.
+    let sel_c = vec!["cell_id".to_string()];
+    let ds = read_xdmf_with_selection(&path, Some(&sel_p), Some(&sel_c)).unwrap();
+    let ug = ds.as_unstructured_grid().unwrap();
+    assert_eq!(ug.point_data.arrays().len(), 1);
+    assert_eq!(ug.cell_data.arrays().len(), 1);
+
+    // Selecting an unknown name drops the array; empty point selection loads no point arrays.
+    let sel_none = vec!["does_not_exist".to_string()];
+    let ds = read_xdmf_with_selection(&path, Some(&sel_none), None).unwrap();
+    let ug = ds.as_unstructured_grid().unwrap();
+    assert_eq!(ug.point_data.arrays().len(), 0);
+    assert!(ug.cell_data.get("cell_id").is_some());
+    let ds = read_xdmf_with_selection(&path, Some(&[]), None).unwrap();
+    let ug = ds.as_unstructured_grid().unwrap();
+    assert_eq!(ug.point_data.arrays().len(), 0);
+}
+
+#[test]
+fn array_selection_post_filters_other_readers_and_file_source() {
+    use paraviz_io::{read_dataset_with_reader_and_selection, DatasetReader};
+
+    let dir = TestDir::new("array_selection_postfilter");
+    let vtk = "\
+# vtk DataFile Version 4.2
+selection test
+ASCII
+DATASET POLYDATA
+POINTS 3 float
+0 0 0
+1 0 0
+0 1 0
+VERTICES 1 4
+3 0 1 2
+POINT_DATA 3
+SCALARS pressure float 1
+LOOKUP_TABLE default
+1 2 3
+SCALARS temperature float 1
+LOOKUP_TABLE default
+4 5 6
+CELL_DATA 1
+SCALARS cell_id int 1
+LOOKUP_TABLE default
+7
+";
+    let path = dir.file("sel.vtk");
+    fs::write(&path, vtk).unwrap();
+
+    // No selection -> all arrays present.
+    let (ds, reader) =
+        read_dataset_with_reader_and_selection(&path, DatasetReader::Auto, None, None).unwrap();
+    assert_eq!(reader, DatasetReader::VtkLegacy);
+    let poly = ds.as_poly_data().unwrap();
+    assert_eq!(poly.point_data.arrays().len(), 2);
+    assert_eq!(poly.cell_data.arrays().len(), 1);
+
+    // Point selection -> only pressure survives; cell arrays untouched.
+    let sel_p = vec!["pressure".to_string()];
+    let (ds, _) =
+        read_dataset_with_reader_and_selection(&path, DatasetReader::Auto, Some(sel_p), None)
+            .unwrap();
+    let poly = ds.as_poly_data().unwrap();
+    assert_eq!(poly.point_data.arrays().len(), 1);
+    assert!(poly.point_data.get("pressure").is_some());
+    assert!(poly.point_data.get("temperature").is_none());
+    assert!(poly.cell_data.get("cell_id").is_some());
+
+    // Same through the pipeline source used by the session.
+    let sel_p = vec!["pressure".to_string()];
+    let sel_c = vec!["cell_id".to_string()];
+    let src = VtkFileSource::with_selection(
+        &path,
+        DatasetReader::Auto,
+        Some(sel_p.clone()),
+        Some(sel_c.clone()),
+    );
+    let ds = Source::execute(&src, 0.0).unwrap();
+    let poly = ds.as_poly_data().unwrap();
+    assert_eq!(poly.point_data.arrays().len(), 1);
+    assert!(poly.point_data.get("pressure").is_some());
+    assert_eq!(poly.cell_data.arrays().len(), 1);
+
+    // Cell selection only -> point arrays untouched.
+    let (ds, _) = read_dataset_with_reader_and_selection(
+        &path,
+        DatasetReader::Auto,
+        None,
+        Some(vec!["cell_id".to_string()]),
+    )
+    .unwrap();
+    let poly = ds.as_poly_data().unwrap();
+    assert_eq!(poly.point_data.arrays().len(), 2);
+    assert_eq!(poly.cell_data.arrays().len(), 1);
+}
+
+#[test]
 fn truncated_and_incomplete_files_return_error_without_panicking() {
     let dir = TestDir::new("truncated_files");
 
