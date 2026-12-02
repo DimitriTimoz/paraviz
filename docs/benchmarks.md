@@ -43,13 +43,37 @@ ParaViz alone, eight workers, 193³ input. Peak RSS uses decimal megabytes and m
 
 | Workload | Baseline (ms) | Optimized (ms) | Baseline peak (MB) | Optimized peak (MB) |
 | --- | ---: | ---: | ---: | ---: |
-| Read VTI | 6.07 | 5.46 | 556 | 93 |
-| Sphere contour | 32.35 | 11.38 | 629 | 90 |
-| Dense contour | 258.28 | 60.70 | 3,216 | 397 |
-| Resample at input size | 75.00 | 6.16 | 103 | 72 |
-| Upsample to 241³ | 145.19 | 12.00 | 166 | 135 |
+| Read VTI | 6.07 | 5.42 | 556 | 93 |
+| Sphere contour | 32.35 | 8.33 | 629 | 77 |
+| Dense contour | 258.28 | 40.03 | 3,216 | 166 |
+| Resample at input size | 75.00 | 6.23 | 103 | 72 |
+| Upsample to 241³ | 145.19 | 12.19 | 166 | 135 |
 
-Profiling located the main costs in duplicated edge records, serial edge hashing, repeated point sampling work, and scalar range conversion when the session initializes the color map. The remaining dense contour cost includes assembling the public polygon representation, which allocates storage for each triangle.
+Profiling located the main costs in duplicated edge records, serial edge hashing, repeated point sampling work, scalar range conversion when the session initializes the color map, and per-polygon `Vec<u32>` allocations in `PolyData::polys`. Replacing per-polygon heap allocations with contiguous flat `CellList` storage, compact `u32` slab edge caches in Marching Cubes, separable `WaveletSource` evaluation, CSR adjacency in `SmoothFilter`, zero-allocation `ExtractSurface` faces, O(1) row-range pruning in `SliceFilter`, and fast PNG encoding reduced dense contour peak RSS from 3,216 MB (and 393 MB pre-`CellList`) down to 166 MB while cutting 720p PNG export from 33.7 ms to 7.5–9.5 ms in Python (13.8 ms in Rust including render).
+
+### Comprehensive subsystem suite (`benchmark_suite`)
+
+Run the full native subsystem benchmark across sources, filters, I/O, and rendering:
+
+```bash
+RAYON_NUM_THREADS=8 cargo run --release --example benchmark_suite
+```
+
+Selected Apple M1 results (median ms):
+
+| Subsystem / Workload | Pre-optimization (ms) | Optimized (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| `source/wavelet-128` | 12.73 | 0.58 | 21.9× |
+| `source/sphere-256x256` | 1.45 | 1.07 | 1.36× |
+| `filter/contour-sphere-193` | 10.09 | 8.51 | 1.19× |
+| `filter/contour-waves-193` | 54.61 | 43.38 | 1.26× |
+| `core/compute-normals-waves-193` | 8.57 | 6.31 | 1.36× |
+| `filter/clip-plane-poly-waves-97` | 23.85 | 10.72 | 2.23× |
+| `filter/smooth-waves-97-10iter` | 66.34 | 23.10 | 2.87× |
+| `filter/extract-surface-ug-64` | 16.62 | 12.43 | 1.34× |
+| `io/write-stl-waves-97` | 172.24 | 77.54 | 2.22× |
+| `io/read-vti-193` (inline base64) | 102.23 | 80.52 | 1.27× |
+| `render/export-png-waves-193-720p` | 55.42 | 13.85 | 4.00× |
 
 ## Reproduce the comparison
 
