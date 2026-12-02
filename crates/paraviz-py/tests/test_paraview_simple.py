@@ -634,3 +634,10 @@ def test_strict_compatibility_rejects_ignored_and_unknown_properties():
         assert proxy.LowerThreshold == 0.125
     finally:
         SetStrictCompatibility(False)
+
+
+def test_paraviz_version_matches_package_metadata():
+    import importlib.metadata
+    import paraviz
+
+    assert paraviz.__version__ == importlib.metadata.version("paraviz")
