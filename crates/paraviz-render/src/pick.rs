@@ -607,36 +607,69 @@ fn pick_points(
     orthographic: bool,
     max_t: f32,
 ) -> Option<PickResult> {
-    let prep = mesh_prep::prepare_points(dataset, &actor.style.color_by);
     let mut best_t = max_t;
-    let mut best_hit: Option<(Vec3, usize, f32)> = None;
+    let mut best_hit: Option<(Vec3, usize, Option<f32>)> = None;
 
-    for (idx, inst) in prep.instances.iter().enumerate() {
-        let p = Vec3::from_array(inst.position);
-        let to_p = p - ray_origin;
-        let t = to_p.dot(ray_dir);
-        if t < 0.0 || t >= best_t {
-            continue;
+    let explicit_pts: Option<&[[f32; 3]]> = match dataset {
+        DataSet::PolyData(pd) => Some(&pd.points),
+        DataSet::StructuredGrid(sg) => Some(&sg.points),
+        DataSet::UnstructuredGrid(ug) => Some(&ug.points),
+        _ => None,
+    };
+
+    if let Some(pts) = explicit_pts {
+        let base_radius = actor.style.point_size.max(4.0) * 0.5 * pixel_world_scale;
+        for (idx, &raw_p) in pts.iter().enumerate() {
+            let p = Vec3::from_array(raw_p);
+            let to_p = p - ray_origin;
+            let t = to_p.dot(ray_dir);
+            if t < 0.0 || t >= best_t {
+                continue;
+            }
+            let closest = ray_origin + ray_dir * t;
+            let perp_dist = (p - closest).length();
+            let scale = if orthographic { 1.0 } else { t };
+            if perp_dist <= base_radius * scale {
+                best_t = t;
+                best_hit = Some((p, idx, None));
+            }
         }
-        let closest = ray_origin + ray_dir * t;
-        let perp_dist = (p - closest).length();
-        let scale = if orthographic { 1.0 } else { t };
-        let radius = (actor.style.point_size.max(4.0) * 0.5) * scale * pixel_world_scale;
-        if perp_dist <= radius {
-            best_t = t;
-            best_hit = Some((p, idx, inst.scalar));
+    } else {
+        let prep = mesh_prep::prepare_points(dataset, &actor.style.color_by);
+        for (idx, inst) in prep.instances.iter().enumerate() {
+            let p = Vec3::from_array(inst.position);
+            let to_p = p - ray_origin;
+            let t = to_p.dot(ray_dir);
+            if t < 0.0 || t >= best_t {
+                continue;
+            }
+            let closest = ray_origin + ray_dir * t;
+            let perp_dist = (p - closest).length();
+            let scale = if orthographic { 1.0 } else { t };
+            let radius = (actor.style.point_size.max(4.0) * 0.5) * scale * pixel_world_scale;
+            if perp_dist <= radius {
+                best_t = t;
+                best_hit = Some((p, idx, Some(inst.scalar)));
+            }
         }
     }
 
-    let (pos, idx, scalar) = best_hit?;
-    let scalar_value = if !matches!(actor.style.color_by, ColorBy::Solid(_)) {
-        Some(scalar as f64)
-    } else {
-        dataset
+    let (pos, idx, cached_scalar) = best_hit?;
+    let scalar_value = match (&actor.style.color_by, cached_scalar) {
+        (ColorBy::PointScalar { .. }, Some(s)) => Some(s as f64),
+        (ColorBy::PointScalar { array, component }, None) => dataset
+            .point_data()
+            .and_then(|pd| pd.get(array))
+            .filter(|a| idx < a.num_tuples())
+            .map(|a| match component {
+                Some(c) if *c < a.num_components => a.data.get_f64(idx * a.num_components + *c),
+                _ => a.get_magnitude(idx),
+            }),
+        _ => dataset
             .point_data()
             .and_then(|pd| pd.active_scalars_array())
             .filter(|a| idx < a.num_tuples())
-            .map(|a| a.get_magnitude(idx))
+            .map(|a| a.get_magnitude(idx)),
     };
 
     Some(PickResult {
