@@ -25,14 +25,24 @@ def run_workloads(args):
             for name in ("RAYON_NUM_THREADS", "VTK_SMP_MAX_THREADS", "VTK_SMP_BACKEND_IN_USE")
         },
     }
+    rank = 0
+    num_ranks = 1
+    controller = None
     if engine == "paraview":
         from vtkmodules.vtkCommonCore import vtkSMPTools, vtkVersion
+        from vtkmodules.vtkParallelCore import vtkMultiProcessController
+
+        controller = vtkMultiProcessController.GetGlobalController()
+        if controller is not None:
+            rank = controller.GetLocalProcessId()
+            num_ranks = controller.GetNumberOfProcesses()
 
         info.update(
             version=pv.GetParaViewSourceVersion(),
             vtk=vtkVersion.GetVTKVersion(),
             vtk_smp=vtkSMPTools.GetBackend(),
             vtk_threads=vtkSMPTools.GetEstimatedNumberOfThreads(),
+            mpi_ranks=num_ranks,
         )
     else:
         from importlib.metadata import version
@@ -45,8 +55,12 @@ def run_workloads(args):
         samples = []
         for i in range(args.warmup + args.repeats):
             item = factory()
+            if controller is not None and num_ranks > 1:
+                controller.Barrier()
             start = time.perf_counter_ns()
             action(item)
+            if controller is not None and num_ranks > 1:
+                controller.Barrier()
             elapsed = (time.perf_counter_ns() - start) / 1e6
             if i >= args.warmup:
                 samples.append(elapsed)
@@ -57,7 +71,8 @@ def run_workloads(args):
             "min_ms": min(samples),
             "max_ms": max(samples),
         }
-        print(f"{key:<36} {statistics.median(samples):>9.3f} ms", flush=True)
+        if rank == 0:
+            print(f"{key:<36} {statistics.median(samples):>9.3f} ms", flush=True)
 
     def pipeline_case(key, factory):
         measured(key, factory, lambda p: p.UpdatePipeline(), pv.Delete)
@@ -207,22 +222,23 @@ def run_workloads(args):
     # 3. I/O Write & Read
     io_dir = args.directory / f"io_{engine}"
     io_dir.mkdir(parents=True, exist_ok=True)
-    vtp_path = io_dir / "waves97.vtp"
-    stl_path = io_dir / "waves97.stl"
-    vtk_path = io_dir / "waves97.vtk"
-    vti_out_path = io_dir / "sphere193_out.vti"
+    if not args.skip_io:
+        vtp_path = io_dir / "waves97.vtp"
+        stl_path = io_dir / "waves97.stl"
+        vtk_path = io_dir / "waves97.vtk"
+        vti_out_path = io_dir / "sphere193_out.vti"
 
-    measured("io/write-vtp-waves-97", lambda: waves_97_iso, lambda p: pv.SaveData(str(vtp_path), proxy=p), lambda _: None)
-    pipeline_case("io/read-vtp-waves-97", lambda: pv.XMLPolyDataReader(FileName=[str(vtp_path)]))
+        measured("io/write-vtp-waves-97", lambda: waves_97_iso, lambda p: pv.SaveData(str(vtp_path), proxy=p), lambda _: None)
+        pipeline_case("io/read-vtp-waves-97", lambda: pv.XMLPolyDataReader(FileName=[str(vtp_path)]))
 
-    measured("io/write-stl-waves-97", lambda: waves_97_iso, lambda p: pv.SaveData(str(stl_path), proxy=p), lambda _: None)
-    pipeline_case("io/read-stl-waves-97", lambda: pv.STLReader(FileNames=[str(stl_path)]) if engine == "paraview" else pv.STLReader(FileName=str(stl_path)))
+        measured("io/write-stl-waves-97", lambda: waves_97_iso, lambda p: pv.SaveData(str(stl_path), proxy=p), lambda _: None)
+        pipeline_case("io/read-stl-waves-97", lambda: pv.STLReader(FileNames=[str(stl_path)]) if engine == "paraview" else pv.STLReader(FileName=str(stl_path)))
 
-    measured("io/write-vtk-legacy-waves-97", lambda: waves_97_iso, lambda p: pv.SaveData(str(vtk_path), proxy=p), lambda _: None)
-    pipeline_case("io/read-vtk-legacy-waves-97", lambda: pv.LegacyVTKReader(FileNames=[str(vtk_path)]))
+        measured("io/write-vtk-legacy-waves-97", lambda: waves_97_iso, lambda p: pv.SaveData(str(vtk_path), proxy=p), lambda _: None)
+        pipeline_case("io/read-vtk-legacy-waves-97", lambda: pv.LegacyVTKReader(FileNames=[str(vtk_path)]))
 
-    measured("io/write-vti-193", lambda: sphere_193, lambda p: pv.SaveData(str(vti_out_path), proxy=p), lambda _: None)
-    pipeline_case("io/read-vti-out-193", lambda: pv.XMLImageDataReader(FileName=[str(vti_out_path)]))
+        measured("io/write-vti-193", lambda: sphere_193, lambda p: pv.SaveData(str(vti_out_path), proxy=p), lambda _: None)
+        pipeline_case("io/read-vti-out-193", lambda: pv.XMLImageDataReader(FileName=[str(vti_out_path)]))
 
     # 4. Cold First-Frame Render + Warm Render (720p)
     if not args.skip_render:
@@ -232,19 +248,24 @@ def run_workloads(args):
             view.UseFXAA = 0
             view.OrientationAxesVisibility = 0
         rep = pv.Show(waves_193_iso, view)
-        pv.ColorBy(rep, None)
+        pv.ColorBy(rep, ("POINTS", "scalar"))
         pv.ResetCamera(view)
         view.CameraPosition = [4.1, 3.2, 4.3]
         view.CameraFocalPoint = [0.0, 0.0, 0.0]
         view.CameraViewUp = [0.0, 0.0, 1.0]
 
         png = io_dir / "screenshot.png"
+        if controller is not None and num_ranks > 1:
+            controller.Barrier()
         t0 = time.perf_counter_ns()
         pv.Render(view)
         pv.SaveScreenshot(str(png), view, ImageResolution=[1280, 720])
+        if controller is not None and num_ranks > 1:
+            controller.Barrier()
         cold_ms = (time.perf_counter_ns() - t0) / 1e6
         output["cases"]["render/cold-first-frame-720p"] = {"median_ms": cold_ms, "samples_ms": [cold_ms]}
-        print(f"{'render/cold-first-frame-720p':<36} {cold_ms:>9.3f} ms", flush=True)
+        if rank == 0:
+            print(f"{'render/cold-first-frame-720p':<36} {cold_ms:>9.3f} ms", flush=True)
 
         measured(
             "render/warm-png-720p",
@@ -262,7 +283,8 @@ def run_workloads(args):
     pv.Delete(sphere_193)
     gc.collect()
 
-    args.output.write_text(json.dumps(output, indent=2) + "\n")
+    if rank == 0:
+        args.output.write_text(json.dumps(output, indent=2) + "\n")
 
 
 def main():
@@ -273,6 +295,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--skip-render", action="store_true")
+    parser.add_argument("--skip-io", action="store_true")
     args = parser.parse_args()
     run_workloads(args)
 

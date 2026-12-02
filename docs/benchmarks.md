@@ -308,6 +308,35 @@ Measured in fresh processes via `/usr/bin/time -l`:
 | `io/read-vtp-waves-97` | 6.35 | 44.96 | 0.14× |
 | `io/read-vtk-legacy-waves-97` | 7.00 | 112.01 | 0.06× |
 
+### ParaView 6.2.1 MPI (`8 × 1` and `4 × 2`) vs ParaViz
+
+Comparing local MPI (`mpiexec -n 8 pvbatch --symmetric` with `VTK_SMP_MAX_THREADS=1`, and `4 × 2` with `VTK_SMP_MAX_THREADS=2`, using `controller.Barrier()` around each timed action and `ColorBy(rep, ("POINTS", "scalar"))`) against ParaViz (`RAYON_NUM_THREADS=8`):
+
+| Operation | ParaView MPI 8×1 (ms) | ParaView MPI 4×2 (ms) | ParaViz (ms) | Ratio (best MPI / ParaViz) |
+| --- | ---: | ---: | ---: | ---: |
+| `source/wavelet-128` | 10.15 | 12.69 | **0.65** | **15.6×** |
+| `source/sphere-256x256` | 3.13 | 3.18 | **1.03** | **3.04×** |
+| `filter/slice-poly-waves-193` | 14.31 | 9.11 | **3.27** | **2.79×** |
+| `filter/threshold-image-64` | 16.84 | 13.09 | **8.74** | **1.50×** |
+| `filter/calculator-193` | 177.38 | 120.29 | **25.35** | **4.75×** |
+| `filter/smooth-waves-97-10iter` | 77.80 | 121.53 | **29.31** | **2.65×** |
+| `filter/gradient-97` | 42.77 | 73.80 | **6.20** | **6.90×** |
+| `render/warm-png-720p` | 119.39 | 144.28 | **20.00** | **5.97×** |
+| `filter/warp-scalar-waves-97` | 3.52 | 4.94 | **3.49** | **1.01×** |
+| `filter/slice-oblique-193` | 16.51 | 5.07 | 29.93 | 0.17× |
+| `filter/clip-plane-image-64` | 11.64 | 10.98 | 18.46 | 0.59× |
+| `filter/clip-plane-poly-waves-97` | 9.24 | 8.23 | 16.26 | 0.51× |
+| `filter/extract-surface-ug-64` | 26.17 | 12.86 | 44.96 | 0.29× |
+| `filter/decimate-waves-97` | 260.42 | 465.90 | 351.56 | 0.74× |
+| `render/cold-first-frame-720p` | 325.86 | 231.27 | 343.52 | 0.67× |
+
+Aggregate end-to-end wall time and Peak RSS across all 8 MPI ranks (`resource.getrusage(RUSAGE_SELF).ru_maxrss` summed over ranks 0..7):
+
+| End-to-end workload | ParaView MPI 8×1 time | ParaViz time | Speedup | ParaView MPI 8×1 Total RSS | ParaViz Peak RSS | Memory reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Load 193³ VTI + Contour + Render 720p | 26.66 s | **0.37 s** | **72.1×** | 3,137.8 MB (max rank 395.2 MB) | **325.6 MB** | **9.64×** |
+| Load 193³ VTI + Calculator | 12.12 s | **0.13 s** | **93.2×** | 2,722.9 MB (max rank 340.7 MB) | **121.1 MB** | **22.5×** |
+
 Key global optimizations implemented:
 - **Core & UI (`paraviz-core`, `paraviz-app`)**: O(1) `DataSet::memory_bytes()` via flat `CellList` lengths, zero-copy `DataArray::as_f32_slice()` and fast `to_scalar_f32` / `F64` `range()`, cached inspector/display/histogram stats in `paraviz-app` (eliminating 60 FPS O(N) scans), and `Arc::ptr_eq` shallow comparison for undo history snapshots.
 - **Filters (`paraviz-filters`)**: Chunked vectorized `CalculatorFilter` evaluator with step-wise `ImageData` coordinates, flat intrusive linked-list adjacency + parallel edge sorting + 24-byte `HeapItem` in `DecimateFilter`, parallel zero-alloc `PolyData` slicing in `SliceFilter`, parallel `ExtractSurface` boundary face sorting, and single-lookup `StreamTracerFilter` RK4/RK45 integration.
