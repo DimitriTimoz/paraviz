@@ -75,6 +75,47 @@ Selected Apple M1 results (median ms):
 | `io/read-vti-193` (inline base64) | 102.23 | 80.52 | 1.27× |
 | `render/export-png-waves-193-720p` | 55.42 | 13.85 | 4.00× |
 
+## Indexed GPU contour on Apple M1
+
+These are contour-to-mesh times on macOS 26.2 with preloaded data and a warm
+GPU engine. GPU timings include field upload, both compute passes, readback,
+and CPU mesh assembly. Each ParaViz median pools seven trials from each of
+two separate processes, after two warm-ups per process. The execution order
+was reversed for the second batch. The CPU used eight Rayon workers.
+
+| Workload | ParaViz 0.3.0 GPU | Indexed GPU | ParaViz CPU | ParaView 6.2.1 best local MPI reference |
+| --- | ---: | ---: | ---: | ---: |
+| Isabel CLOUD, 500 × 500 × 100 | 593.84 ms | 67.60 ms | 58.13 ms | 94.19 ms (4 × 2) |
+| Dense waves, 257³ | 696.29 ms | 65.53 ms | 72.38 ms | 68.40 ms (8 × 1) |
+
+The MPI column comes from the earlier same-machine comparison, which measured
+time to produce rank-local meshes without client aggregation. It serves as a
+reference for this retest. Interface latency and rendering were outside both
+timed workloads. The 2.87 ms difference on the dense workload is too small to
+support a performance advantage claim from these runs.
+
+Peak process RSS, taking the larger peak from the two fresh processes per
+configuration, fell from 491 to 397 MB on Isabel and from 480 to 333 MB on
+dense waves. GPU vertex and triangle counts and Float32 bounds matched the
+0.3.0 outputs on both inputs. Surface area changed by less than 10⁻⁷ relative.
+See the [raw ParaViz samples](benchmarks-gpu-contour-m1.json) for the input
+hashes, timing samples, and geometry measurements.
+
+```bash
+cargo build --locked --release --example benchmark_gpu_contour
+RAYON_NUM_THREADS=8 /usr/bin/time -lp target/release/examples/benchmark_gpu_contour \
+  isabel-cloud-f48.vti CLOUD 0.00006 7 gpu
+RAYON_NUM_THREADS=8 /usr/bin/time -lp target/release/examples/benchmark_gpu_contour \
+  waves-257.vti '' 0.52 7 gpu
+```
+
+Use the same example source with the 0.3.0 tag to reproduce the baseline.
+Replace `gpu` with `cpu` for the CPU timing. An empty field name selects the
+active scalar field. Generate the dense fixture with
+`python3 examples/benchmark_compare.py fixtures DATA_DIR --sizes 257`.
+The Isabel fixture is the SDRBench Float32 `CLOUD` field at frame 48 wrapped
+in uncompressed VTK ImageData.
+
 ## Reproduce the comparison
 
 Use an environment with NumPy and an installed ParaViz wheel. Point `PVPYTHON` to the ParaView executable and use separate interpreters to keep the packages with the shared `paraview` name isolated. For an older ParaViz revision, build its wheel and run this same script against it.

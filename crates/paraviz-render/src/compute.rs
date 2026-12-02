@@ -9,191 +9,27 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct McUniforms {
     dims: [u32; 4],
     origin: [f32; 4],
     spacing: [f32; 4],
-    max_triangles: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
     cell_start: [u32; 4],
     cell_size: [u32; 4],
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuMcVertex {
-    pos_scalar: [f32; 4],
-    normal_t: [f32; 4],
-    edge_key: [u32; 4],
+    position_scalar: [f32; 4],
+    normal: [f32; 3],
+    boundary_edge: u32,
 }
 
-const MC_COMPUTE_WGSL: &str = r#"
-struct McUniforms {
-    dims: vec4<u32>,
-    origin: vec4<f32>,
-    spacing: vec4<f32>,
-    max_triangles: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
-    cell_start: vec4<u32>,
-    cell_size: vec4<u32>,
-};
-
-struct GpuMcVertex {
-    pos_scalar: vec4<f32>,
-    normal_t: vec4<f32>,
-    edge_key: vec4<u32>,
-};
-
-@group(0) @binding(0)
-var<uniform> u: McUniforms;
-@group(0) @binding(1)
-var<storage, read> scalars: array<f32>;
-@group(0) @binding(2)
-var<storage, read> edge_table: array<u32>;
-@group(0) @binding(3)
-var<storage, read> tri_table: array<i32>;
-@group(0) @binding(4)
-var<storage, read_write> counter: atomic<u32>;
-@group(0) @binding(5)
-var<storage, read_write> out_verts: array<GpuMcVertex>;
-
-fn pt_index(i: u32, j: u32, k: u32) -> u32 {
-    return i + u.dims.x * (j + u.dims.y * k);
-}
-
-fn pt_coords(i: u32, j: u32, k: u32) -> vec3<f32> {
-    return u.origin.xyz + vec3<f32>(f32(i), f32(j), f32(k)) * u.spacing.xyz;
-}
-
-fn sample_grad_normal(i: u32, j: u32, k: u32) -> vec3<f32> {
-    let nx = u.dims.x;
-    let ny = u.dims.y;
-    let nz = u.dims.z;
-
-    let ix0 = select(i - 1u, 0u, i == 0u);
-    let ix1 = min(i + 1u, nx - 1u);
-    let iy0 = select(j - 1u, 0u, j == 0u);
-    let iy1 = min(j + 1u, ny - 1u);
-    let iz0 = select(k - 1u, 0u, k == 0u);
-    let iz1 = min(k + 1u, nz - 1u);
-
-    let dx_denom = max(f32(ix1 - ix0) * u.spacing.x, 1e-6);
-    let dy_denom = max(f32(iy1 - iy0) * u.spacing.y, 1e-6);
-    let dz_denom = max(f32(iz1 - iz0) * u.spacing.z, 1e-6);
-
-    let gx = (scalars[pt_index(ix1, j, k)] - scalars[pt_index(ix0, j, k)]) / dx_denom;
-    let gy = (scalars[pt_index(i, iy1, k)] - scalars[pt_index(i, iy0, k)]) / dy_denom;
-    let gz = (scalars[pt_index(i, j, iz1)] - scalars[pt_index(i, j, iz0)]) / dz_denom;
-
-    let g = vec3<f32>(gx, gy, gz);
-    let len = length(g);
-    if (len > 1e-8) {
-        return g / len;
-    }
-    return vec3<f32>(0.0, 0.0, 1.0);
-}
-
-fn interp_edge_vertex(
-    c_a_i: u32, c_a_j: u32, c_a_k: u32, va: f32,
-    c_b_i: u32, c_b_j: u32, c_b_k: u32, vb: f32,
-    iso: f32,
-) -> GpuMcVertex {
-    let ia = pt_index(c_a_i, c_a_j, c_a_k);
-    let ib = pt_index(c_b_i, c_b_j, c_b_k);
-    let denom = vb - va;
-    var t: f32 = 0.5;
-    if (abs(denom) > 1e-12) {
-        t = clamp((iso - va) / denom, 0.0, 1.0);
-    }
-    let pa = pt_coords(c_a_i, c_a_j, c_a_k);
-    let pb = pt_coords(c_b_i, c_b_j, c_b_k);
-    let p = mix(pa, pb, t);
-    let s = mix(va, vb, t);
-
-    let na = sample_grad_normal(c_a_i, c_a_j, c_a_k);
-    let nb = sample_grad_normal(c_b_i, c_b_j, c_b_k);
-    let n_mix = mix(na, nb, t);
-    let n_len = length(n_mix);
-    let n = select(vec3<f32>(0.0, 0.0, 1.0), n_mix / n_len, n_len > 1e-8);
-
-    let lo = min(ia, ib);
-    let hi = max(ia, ib);
-
-    var v: GpuMcVertex;
-    v.pos_scalar = vec4<f32>(p, s);
-    v.normal_t = vec4<f32>(n, t);
-    v.edge_key = vec4<u32>(lo, hi, 0u, 0u);
-    return v;
-}
-
-@compute @workgroup_size(4, 4, 4)
-fn mc_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (any(gid >= u.cell_size.xyz)) {
-        return;
-    }
-    let i = gid.x + u.cell_start.x;
-    let j = gid.y + u.cell_start.y;
-    let k = gid.z + u.cell_start.z;
-    let iso = u.spacing.w;
-
-    let ci = array<u32, 8>(i, i + 1u, i + 1u, i, i, i + 1u, i + 1u, i);
-    let cj = array<u32, 8>(j, j, j + 1u, j + 1u, j, j, j + 1u, j + 1u);
-    let ck = array<u32, 8>(k, k, k, k, k + 1u, k + 1u, k + 1u, k + 1u);
-
-    var vals: array<f32, 8>;
-    var cube_index: u32 = 0u;
-    for (var b: u32 = 0u; b < 8u; b = b + 1u) {
-        let v = scalars[pt_index(ci[b], cj[b], ck[b])];
-        vals[b] = v;
-        if (v < iso) {
-            cube_index = cube_index | (1u << b);
-        }
-    }
-
-    let edge_mask = edge_table[cube_index];
-    if (edge_mask == 0u) {
-        return;
-    }
-
-    var edge_c0 = array<u32, 12>(0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 0u, 1u, 2u, 3u);
-    var edge_c1 = array<u32, 12>(1u, 2u, 3u, 0u, 5u, 6u, 7u, 4u, 4u, 5u, 6u, 7u);
-
-    var vert_list: array<GpuMcVertex, 12>;
-    for (var e: u32 = 0u; e < 12u; e = e + 1u) {
-        if ((edge_mask & (1u << e)) != 0u) {
-            let a = edge_c0[e];
-            let b = edge_c1[e];
-            vert_list[e] = interp_edge_vertex(
-                ci[a], cj[a], ck[a], vals[a],
-                ci[b], cj[b], ck[b], vals[b],
-                iso,
-            );
-        }
-    }
-
-    let base = cube_index * 16u;
-    for (var t_off: u32 = 0u; t_off < 15u; t_off = t_off + 3u) {
-        let e0 = tri_table[base + t_off];
-        if (e0 < 0) {
-            break;
-        }
-        let e1 = tri_table[base + t_off + 1u];
-        let e2 = tri_table[base + t_off + 2u];
-        let slot = atomicAdd(&counter, 1u);
-        if (slot < u.max_triangles) {
-            let out_base = slot * 3u;
-            out_verts[out_base] = vert_list[u32(e0)];
-            out_verts[out_base + 1u] = vert_list[u32(e1)];
-            out_verts[out_base + 2u] = vert_list[u32(e2)];
-        }
-    }
-}
-"#;
+const WORKGROUP: [u32; 3] = [32, 2, 1];
+const VERTEX_BYTES: u64 = size_of::<GpuMcVertex>() as u64;
+const TRIANGLE_BYTES: u64 = size_of::<[u32; 3]>() as u64;
+const POINT_EDGE_BYTES: u64 = size_of::<[u32; 3]>() as u64;
 
 #[derive(Clone, Copy)]
 struct CellRegion {
@@ -215,16 +51,97 @@ impl CellRegion {
         b.size[axis] -= half;
         Some([a, b])
     }
+    fn dimensions(self) -> [u32; 3] {
+        self.size.map(|extent| extent + 1)
+    }
+
+    fn cells(self) -> u64 {
+        self.size.into_iter().map(u64::from).product()
+    }
+
+    fn edge_bytes(self) -> u64 {
+        self.dimensions()
+            .into_iter()
+            .map(u64::from)
+            .product::<u64>()
+            * POINT_EDGE_BYTES
+    }
 }
 
-/// GPU Marching Cubes contour engine using a WebGPU compute pipeline.
+struct ContourMesh {
+    poly: PolyData,
+    normals: Vec<f32>,
+    scalars: Vec<f32>,
+    boundary_vertices: FxHashMap<u32, u32>,
+    remap: Vec<u32>,
+}
+
+impl ContourMesh {
+    fn append(&mut self, vertices: &[GpuMcVertex], triangles: &[[u32; 3]], tiled: bool) {
+        self.poly.points.reserve(vertices.len());
+        self.normals.reserve(vertices.len() * 3);
+        self.scalars.reserve(vertices.len());
+        self.poly.polys.reserve_triangles(triangles.len());
+
+        if tiled && !self.poly.points.is_empty() {
+            // Only edges tangent to an internal tile face can occur in two tiles.
+            self.remap.clear();
+            self.remap.reserve(vertices.len());
+            for vertex in vertices {
+                let id = self.poly.points.len() as u32;
+                if vertex.boundary_edge != 0 {
+                    let existing = self
+                        .boundary_vertices
+                        .entry(vertex.boundary_edge)
+                        .or_insert(id);
+                    if *existing != id {
+                        self.remap.push(*existing);
+                        continue;
+                    }
+                }
+                self.remap.push(id);
+                let [x, y, z, scalar] = vertex.position_scalar;
+                self.poly.points.push([x, y, z]);
+                self.normals.extend_from_slice(&vertex.normal);
+                self.scalars.push(scalar);
+            }
+            for triangle in triangles {
+                self.poly
+                    .polys
+                    .push_triangle(triangle.map(|id| self.remap[id as usize]));
+            }
+        } else {
+            for (id, vertex) in vertices.iter().enumerate() {
+                if tiled && vertex.boundary_edge != 0 {
+                    self.boundary_vertices
+                        .insert(vertex.boundary_edge, id as u32);
+                }
+                let [x, y, z, scalar] = vertex.position_scalar;
+                self.poly.points.push([x, y, z]);
+                self.normals.extend_from_slice(&vertex.normal);
+                self.scalars.push(scalar);
+            }
+            self.poly.polys.extend_triangles(triangles);
+        }
+    }
+}
+
+pub(crate) fn contour_device_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    if adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu {
+        adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+    } else {
+        wgpu::Features::empty()
+    }
+}
+
+/// GPU Marching Cubes contour engine using two WebGPU compute passes.
 pub struct GpuContourEngine {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     bgl: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
-    edge_table_buf: wgpu::Buffer,
-    tri_table_buf: wgpu::Buffer,
+    vertex_pipeline: wgpu::ComputePipeline,
+    triangle_pipeline: wgpu::ComputePipeline,
+    cases: wgpu::Buffer,
 }
 
 impl GpuContourEngine {
@@ -242,7 +159,7 @@ impl GpuContourEngine {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("paraviz-compute-device"),
-                required_features: wgpu::Features::empty(),
+                required_features: contour_device_features(&adapter),
                 required_limits: wgpu::Limits::default(),
                 experimental_features: Default::default(),
                 memory_hints: Default::default(),
@@ -256,110 +173,70 @@ impl GpuContourEngine {
     pub fn from_device(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("paraviz-mc-compute-shader"),
-            source: wgpu::ShaderSource::Wgsl(MC_COMPUTE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!("compute_contour.wgsl").into()),
         });
-
+        let entries = std::array::from_fn::<_, 7, _>(|binding| wgpu::BindGroupLayoutEntry {
+            binding: binding as u32,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: if binding == 0 || binding == 2 {
+                    wgpu::BufferBindingType::Uniform
+                } else {
+                    wgpu::BufferBindingType::Storage {
+                        read_only: binding == 1,
+                    }
+                },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("paraviz-mc-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &entries,
         });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("paraviz-mc-pipeline-layout"),
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
+        let pipeline = |entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&layout),
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let vertex_pipeline = pipeline("emit_vertices");
+        let triangle_pipeline = pipeline("emit_triangles");
 
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("paraviz-mc-compute-pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("mc_main"),
-            compilation_options: Default::default(),
-            cache: None,
+        // Pack each case into 15 four-bit edge IDs and a four-bit triangle count.
+        // The shader reads two cases per aligned 16-byte uniform array element.
+        let packed_cases = TRI_TABLE.map(|edges| {
+            let mut packed = [0u32; 2];
+            let mut corners = 0;
+            for (i, edge) in edges.into_iter().take_while(|&edge| edge >= 0).enumerate() {
+                packed[i / 8] |= (edge as u32) << ((i % 8) * 4);
+                corners += 1;
+            }
+            packed[1] |= (corners / 3) << 28;
+            packed
         });
-
-        let edge_table_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("paraviz-mc-edge-table"),
-            contents: bytemuck::cast_slice(&EDGE_TABLE),
-            usage: wgpu::BufferUsages::STORAGE,
+        let cases = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("paraviz-mc-cases"),
+            contents: bytemuck::cast_slice(&packed_cases),
+            usage: wgpu::BufferUsages::UNIFORM,
         });
-
-        let tri_table_flat: Vec<i32> = TRI_TABLE.iter().flatten().copied().collect();
-        let tri_table_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("paraviz-mc-tri-table"),
-            contents: bytemuck::cast_slice(&tri_table_flat),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-
         Self {
             device,
             queue,
             bgl,
-            pipeline,
-            edge_table_buf,
-            tri_table_buf,
+            vertex_pipeline,
+            triangle_pipeline,
+            cases,
         }
     }
 
@@ -382,8 +259,8 @@ impl GpuContourEngine {
     }
 
     /// Extracts an isosurface at `iso_value` from `image` (`field_name` or active scalars if empty)
-    /// using the GPU Marching Cubes compute shader, returning a welded watertight [`PolyData`]
-    /// with smooth normals and interpolated scalar values.
+    /// using GPU Marching Cubes, returning a welded [`PolyData`] with smooth normals
+    /// and interpolated scalar values.
     pub fn contour_imagedata(
         &self,
         image: &ImageData,
@@ -402,28 +279,29 @@ impl GpuContourEngine {
         };
         let arr = arr
             .ok_or_else(|| RenderError::Contour(format!("Missing scalar array '{field_name}'")))?;
-        let scalar_name = arr.name.clone();
         let limits = self.device.limits();
         let binding_bytes = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
+        // Share one staging buffer for vertex and triangle data.
+        let output_bytes = binding_bytes.min(limits.max_buffer_size / 2);
+        let max_capacity = [VERTEX_BYTES, TRIANGLE_BYTES]
+            .map(|stride| (output_bytes / stride).min(u64::from(u32::MAX / 3)) as u32);
+        if max_capacity.contains(&0) {
+            return Err(RenderError::Contour(
+                "GPU storage limit is too small for Marching Cubes".into(),
+            ));
+        }
         let point_count = [nx, ny, nz]
             .into_iter()
             .try_fold(1usize, usize::checked_mul)
             .ok_or_else(|| RenderError::Contour("Grid point count overflow".into()))?;
         if point_count != arr.num_tuples()
-            || point_count > u32::MAX as usize
+            || point_count > (u32::MAX / 3) as usize
             || point_count as u64 > binding_bytes / 4
         {
             return Err(RenderError::Contour(
                 "Invalid scalar count or volume exceeds the GPU storage binding limit".into(),
-            ));
-        }
-        let max_supported =
-            (binding_bytes / (3 * std::mem::size_of::<GpuMcVertex>() as u64)) as u32;
-        if max_supported < 5 {
-            return Err(RenderError::Contour(
-                "GPU storage limit is too small for Marching Cubes".into(),
             ));
         }
         let iso_value = iso_value as f32;
@@ -433,253 +311,263 @@ impl GpuContourEngine {
             ));
         }
         let scalar_buf = self.upload_scalar_buffer(arr);
-        let mut pending = vec![CellRegion {
+        let root = CellRegion {
             start: [0; 3],
             size: [(nx - 1) as u32, (ny - 1) as u32, (nz - 1) as u32],
-        }];
-        let mut edge_to_vid = FxHashMap::default();
-        let mut points = Vec::new();
-        let mut normals = Vec::new();
-        let mut out_scalars = Vec::new();
-        let mut tris = Vec::new();
-
-        let mut weld = |raw: &[GpuMcVertex]| {
-            if points.is_empty() {
-                let vertex_hint = raw.len().div_ceil(6);
-                edge_to_vid.reserve(vertex_hint);
-                points.reserve(vertex_hint);
-                normals.reserve(vertex_hint);
-                out_scalars.reserve(vertex_hint);
-            }
-            tris.reserve(raw.len() / 3);
-
-            // Global edge keys join adjacent regions without introducing seams.
-            for tri in raw.as_chunks::<3>().0 {
-                let mut idx = [0u32; 3];
-                for (corner, vertex) in tri.iter().enumerate() {
-                    let key = ((vertex.edge_key[0] as u64) << 32) | u64::from(vertex.edge_key[1]);
-                    idx[corner] = *edge_to_vid.entry(key).or_insert_with(|| {
-                        let id = points.len() as u32;
-                        points.push([
-                            vertex.pos_scalar[0],
-                            vertex.pos_scalar[1],
-                            vertex.pos_scalar[2],
-                        ]);
-                        normals.push([vertex.normal_t[0], vertex.normal_t[1], vertex.normal_t[2]]);
-                        out_scalars.push(vertex.pos_scalar[3]);
-                        id
-                    });
-                }
-                if idx[0] != idx[1] && idx[1] != idx[2] && idx[0] != idx[2] {
-                    tris.push(idx);
-                }
-            }
+        };
+        // Prefer contiguous Z slabs. Divide the depth evenly so the scratch
+        // buffer can be shared across slabs with minimal unused space.
+        let plane_bytes = nx as u64 * ny as u64 * POINT_EDGE_BYTES;
+        let slab_depth = (binding_bytes / plane_bytes)
+            .saturating_sub(1)
+            .min(u64::from(
+                limits
+                    .max_compute_workgroups_per_dimension
+                    .saturating_sub(1),
+            ))
+            .min(u64::from(root.size[2])) as u32;
+        let mut pending = if slab_depth == 0 {
+            vec![root]
+        } else {
+            let depth = root.size[2].div_ceil(root.size[2].div_ceil(slab_depth));
+            (0..root.size[2])
+                .step_by(depth as usize)
+                .rev()
+                .map(|z| CellRegion {
+                    start: [0, 0, z],
+                    size: [root.size[0], root.size[1], depth.min(root.size[2] - z)],
+                })
+                .collect()
+        };
+        let mut mesh = ContourMesh {
+            poly: PolyData::new(),
+            normals: Vec::new(),
+            scalars: Vec::new(),
+            boundary_vertices: FxHashMap::default(),
+            remap: Vec::new(),
         };
 
+        let mut edges = None;
         while let Some(region) = pending.pop() {
-            if region
-                .size
-                .iter()
-                .any(|extent| extent.div_ceil(4) > limits.max_compute_workgroups_per_dimension)
+            let points = region.dimensions();
+            if region.edge_bytes() > binding_bytes
+                || region.cells() > u64::from(u32::MAX / 5)
+                || points.into_iter().zip(WORKGROUP).any(|(n, group)| {
+                    n.div_ceil(group) > limits.max_compute_workgroups_per_dimension
+                })
             {
-                pending.extend(
-                    region.split().ok_or_else(|| {
-                        RenderError::Contour("GPU dispatch limit exceeded".into())
-                    })?,
-                );
+                pending.extend(region.split().ok_or_else(|| {
+                    RenderError::Contour("GPU storage or dispatch limit exceeded".into())
+                })?);
                 continue;
             }
-            let cells = region
-                .size
-                .iter()
-                .map(|&extent| u64::from(extent))
-                .product::<u64>();
-            let initial_cap = (cells * 5).min(u64::from(max_supported.min(600_000))) as u32;
-            let mut capacity = initial_cap;
-            let mut count = self.dispatch_and_readback(
-                image,
-                &scalar_buf,
-                iso_value,
-                region,
-                capacity,
-                &mut weld,
-            )?;
-            if count > capacity && count <= max_supported {
-                capacity = count;
-                count = self.dispatch_and_readback(
-                    image,
-                    &scalar_buf,
+
+            // Every referenced edge ID is rewritten by the first pass, so the
+            // scratch buffer does not need to be cleared between tiles.
+            let edge_bytes = region.edge_bytes();
+            if edges
+                .as_ref()
+                .is_none_or(|buffer: &wgpu::Buffer| buffer.size() < edge_bytes)
+            {
+                edges = Some(self.buffer(
+                    "paraviz-mc-point-edges",
+                    edge_bytes,
+                    wgpu::BufferUsages::STORAGE,
+                ));
+            }
+            let edges = edges.as_ref().unwrap();
+            // Grow to the measured output size for dense inputs or split again
+            // if one buffer would exceed the binding limit.
+            let cells = region.cells();
+            let initial = [cells.div_ceil(10), cells.div_ceil(5)];
+            let mut capacity =
+                std::array::from_fn(|i| initial[i].min(u64::from(max_capacity[i])) as u32);
+            let uniforms = McUniforms {
+                dims: [nx as u32, ny as u32, nz as u32, 0],
+                origin: [
+                    image.origin[0] as f32,
+                    image.origin[1] as f32,
+                    image.origin[2] as f32,
+                    0.0,
+                ],
+                spacing: [
+                    image.spacing[0] as f32,
+                    image.spacing[1] as f32,
+                    image.spacing[2] as f32,
                     iso_value,
+                ],
+                cell_start: [region.start[0], region.start[1], region.start[2], 0],
+                cell_size: [region.size[0], region.size[1], region.size[2], 0],
+            };
+            let tiled = region.size != root.size;
+            loop {
+                let counts = self.dispatch(
+                    &uniforms,
+                    &scalar_buf,
+                    edges,
                     region,
                     capacity,
-                    &mut weld,
+                    |vertices, triangles| {
+                        mesh.append(vertices, triangles, tiled);
+                    },
                 )?;
-            }
-            if count > capacity {
-                pending.extend(region.split().ok_or_else(|| {
-                    RenderError::Contour("GPU contour exceeded output capacity".into())
-                })?);
+                if counts[0] <= capacity[0] && counts[1] <= capacity[1] {
+                    break;
+                }
+                if counts[0] > max_capacity[0] || counts[1] > max_capacity[1] {
+                    pending.extend(region.split().ok_or_else(|| {
+                        RenderError::Contour("GPU contour exceeded output capacity".into())
+                    })?);
+                    break;
+                }
+                capacity = std::array::from_fn(|i| capacity[i].max(counts[i]));
             }
         }
-        if tris.is_empty() {
+        if mesh.poly.polys.is_empty() {
             return Ok(PolyData::new());
         }
-
-        let mut poly = PolyData::from_triangles(points, tris);
-        poly.point_data
-            .set_scalars(DataArray::scalars_f32(scalar_name, out_scalars));
-        poly.point_data
-            .set_normals(DataArray::vectors_f32("Normals", normals));
-        Ok(poly)
+        mesh.poly
+            .point_data
+            .set_scalars(DataArray::scalars_f32(&arr.name, mesh.scalars));
+        mesh.poly.point_data.set_normals(DataArray::new(
+            "Normals",
+            3,
+            ArrayData::F32(mesh.normals),
+        ));
+        Ok(mesh.poly)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_and_readback(
+    fn dispatch(
         &self,
-        image: &ImageData,
-        scalar_buf: &wgpu::Buffer,
-        iso_value: f32,
+        uniforms: &McUniforms,
+        scalars: &wgpu::Buffer,
+        edges: &wgpu::Buffer,
         region: CellRegion,
-        max_triangles: u32,
-        weld: impl FnMut(&[GpuMcVertex]),
-    ) -> Result<u32, RenderError> {
-        let uniforms = McUniforms {
-            dims: [
-                image.dimensions[0] as u32,
-                image.dimensions[1] as u32,
-                image.dimensions[2] as u32,
-                0,
-            ],
-            origin: [
-                image.origin[0] as f32,
-                image.origin[1] as f32,
-                image.origin[2] as f32,
-                0.0,
-            ],
-            spacing: [
-                image.spacing[0] as f32,
-                image.spacing[1] as f32,
-                image.spacing[2] as f32,
-                iso_value,
-            ],
-            max_triangles,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-            cell_start: [region.start[0], region.start[1], region.start[2], 0],
-            cell_size: [region.size[0], region.size[1], region.size[2], 0],
-        };
-
-        let uniform_buf = self
+        capacity: [u32; 2],
+        append: impl FnOnce(&[GpuMcVertex], &[[u32; 3]]),
+    ) -> Result<[u32; 2], RenderError> {
+        let uniform = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("paraviz-mc-uniform"),
-                contents: bytemuck::bytes_of(&uniforms),
+                contents: bytemuck::bytes_of(uniforms),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-
-        let counter_buf = self
+        let counts = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("paraviz-mc-counter"),
-                contents: bytemuck::bytes_of(&0u32),
+                label: Some("paraviz-mc-counts"),
+                contents: bytemuck::bytes_of(&[0u32; 2]),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
-
-        let out_size = (max_triangles as u64) * 3 * (std::mem::size_of::<GpuMcVertex>() as u64);
-        let out_verts_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("paraviz-mc-out-verts"),
-            size: out_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
+        let direct_map = self
+            .device
+            .features()
+            .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let output = wgpu::BufferUsages::STORAGE
+            | if direct_map {
+                wgpu::BufferUsages::MAP_READ
+            } else {
+                wgpu::BufferUsages::COPY_SRC
+            };
+        let vertices = self.buffer(
+            "paraviz-mc-vertices",
+            u64::from(capacity[0]) * VERTEX_BYTES,
+            output,
+        );
+        let triangles = self.buffer(
+            "paraviz-mc-triangles",
+            u64::from(capacity[1]) * TRIANGLE_BYTES,
+            output,
+        );
+        let entries = [
+            &uniform,
+            scalars,
+            &self.cases,
+            &counts,
+            edges,
+            &vertices,
+            &triangles,
+        ]
+        .iter()
+        .enumerate()
+        .map(|(binding, buffer)| wgpu::BindGroupEntry {
+            binding: binding as u32,
+            resource: buffer.as_entire_binding(),
+        })
+        .collect::<Vec<_>>();
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("paraviz-mc-bg"),
             layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scalar_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.edge_table_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.tri_table_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: counter_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: out_verts_buf.as_entire_binding(),
-                },
-            ],
+            entries: &entries,
         });
 
-        let counter_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("paraviz-mc-counter-staging"),
-            size: 4,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("paraviz-mc-encoder"),
-            });
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("paraviz-mc-pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.pipeline);
-            cpass.set_bind_group(0, &bind_group, &[]);
-            let [x, y, z] = region.size.map(|extent| extent.div_ceil(4));
-            cpass.dispatch_workgroups(x, y, z);
+        let readback = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+        let count_staging = self.buffer("paraviz-mc-count-staging", 8, readback);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        for (pipeline, dimensions) in [
+            (&self.vertex_pipeline, region.dimensions()),
+            (&self.triangle_pipeline, region.size),
+        ] {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let [x, y, z] = std::array::from_fn(|i| dimensions[i].div_ceil(WORKGROUP[i]));
+            pass.dispatch_workgroups(x, y, z);
         }
-        encoder.copy_buffer_to_buffer(&counter_buf, 0, &counter_staging, 0, 4);
+        encoder.copy_buffer_to_buffer(&counts, 0, &count_staging, 0, 8);
         self.queue.submit(Some(encoder.finish()));
-
-        let tri_count = self.with_mapped_buffer::<u32, _>(&counter_staging, |values| values[0])?;
-        let actual_tris = tri_count.min(max_triangles);
-        if actual_tris == 0 || tri_count > max_triangles {
-            return Ok(tri_count);
+        let written = self.with_mapped_buffer::<[u32; 2], _>(&count_staging, |counts| counts[0])?;
+        if written[1] == 0 || written[0] > capacity[0] || written[1] > capacity[1] {
+            return Ok(written);
         }
 
-        let read_bytes = (actual_tris as u64) * 3 * (std::mem::size_of::<GpuMcVertex>() as u64);
-        let verts_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("paraviz-mc-verts-staging"),
-            size: read_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        if direct_map {
+            self.with_mapped_buffer::<GpuMcVertex, _>(&vertices, |vertices| {
+                self.with_mapped_buffer::<[u32; 3], _>(&triangles, |triangles| {
+                    append(
+                        &vertices[..written[0] as usize],
+                        &triangles[..written[1] as usize],
+                    );
+                })
+            })??;
+            return Ok(written);
+        }
+
+        let vertex_bytes = u64::from(written[0]) * VERTEX_BYTES;
+        let triangle_bytes = u64::from(written[1]) * TRIANGLE_BYTES;
+        let staging = self.buffer(
+            "paraviz-mc-mesh-staging",
+            vertex_bytes + triangle_bytes,
+            readback,
+        );
+        let mut copy = self.device.create_command_encoder(&Default::default());
+        copy.copy_buffer_to_buffer(&vertices, 0, &staging, 0, vertex_bytes);
+        copy.copy_buffer_to_buffer(&triangles, 0, &staging, vertex_bytes, triangle_bytes);
+        self.queue.submit(Some(copy.finish()));
+        self.with_mapped_buffer::<u8, _>(&staging, |bytes| {
+            let (vertices, triangles) = bytes.split_at(vertex_bytes as usize);
+            append(
+                bytemuck::cast_slice(vertices),
+                bytemuck::cast_slice(triangles),
+            );
+        })?;
+        Ok(written)
+    }
+
+    fn buffer(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
             mapped_at_creation: false,
-        });
-
-        let mut copy_enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("paraviz-mc-readback-encoder"),
-            });
-        copy_enc.copy_buffer_to_buffer(&out_verts_buf, 0, &verts_staging, 0, read_bytes);
-        self.queue.submit(Some(copy_enc.finish()));
-
-        self.with_mapped_buffer(&verts_staging, weld)?;
-        Ok(tri_count)
+        })
     }
 
     fn with_mapped_buffer<T: Pod, R>(
         &self,
         staging: &wgpu::Buffer,
-        mut use_buffer: impl FnMut(&[T]) -> R,
+        use_buffer: impl FnOnce(&[T]) -> R,
     ) -> Result<R, RenderError> {
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -696,7 +584,7 @@ impl GpuContourEngine {
             .get_mapped_range()
             .map_err(|e| RenderError::BufferMap(format!("{e:?}")))?;
         let result = bytemuck::try_cast_slice(&mapped)
-            .map(&mut use_buffer)
+            .map(use_buffer)
             .map_err(|error| RenderError::BufferMap(error.to_string()));
         drop(mapped);
         staging.unmap();
@@ -704,44 +592,6 @@ impl GpuContourEngine {
     }
 }
 
-/// Complete 256-entry Marching Cubes edge intersection bitmask table (Paul Bourke).
-#[rustfmt::skip]
-const EDGE_TABLE: [u32; 256] = [
-    0x0, 0x109, 0x203, 0x30a, 0x406, 0x50f, 0x605, 0x70c,
-    0x80c, 0x905, 0xa0f, 0xb06, 0xc0a, 0xd03, 0xe09, 0xf00,
-    0x190, 0x99, 0x393, 0x29a, 0x596, 0x49f, 0x795, 0x69c,
-    0x99c, 0x895, 0xb9f, 0xa96, 0xd9a, 0xc93, 0xf99, 0xe90,
-    0x230, 0x339, 0x33, 0x13a, 0x636, 0x73f, 0x435, 0x53c,
-    0xa3c, 0xb35, 0x83f, 0x936, 0xe3a, 0xf33, 0xc39, 0xd30,
-    0x3a0, 0x2a9, 0x1a3, 0xaa, 0x7a6, 0x6af, 0x5a5, 0x4ac,
-    0xbac, 0xaa5, 0x9af, 0x8a6, 0xfaa, 0xea3, 0xda9, 0xca0,
-    0x460, 0x569, 0x663, 0x76a, 0x66, 0x16f, 0x265, 0x36c,
-    0xc6c, 0xd65, 0xe6f, 0xf66, 0x86a, 0x963, 0xa69, 0xb60,
-    0x5f0, 0x4f9, 0x7f3, 0x6fa, 0x1f6, 0xff, 0x3f5, 0x2fc,
-    0xdfc, 0xcf5, 0xfff, 0xef6, 0x9fa, 0x8f3, 0xbf9, 0xaf0,
-    0x650, 0x759, 0x453, 0x55a, 0x256, 0x35f, 0x55, 0x15c,
-    0xe5c, 0xf55, 0xc5f, 0xd56, 0xa5a, 0xb53, 0x859, 0x950,
-    0x7c0, 0x6c9, 0x5c3, 0x4ca, 0x3c6, 0x2cf, 0x1c5, 0xcc,
-    0xfcc, 0xec5, 0xdcf, 0xcc6, 0xbca, 0xac3, 0x9c9, 0x8c0,
-    0x8c0, 0x9c9, 0xac3, 0xbca, 0xcc6, 0xdcf, 0xec5, 0xfcc,
-    0xcc, 0x1c5, 0x2cf, 0x3c6, 0x4ca, 0x5c3, 0x6c9, 0x7c0,
-    0x950, 0x859, 0xb53, 0xa5a, 0xd56, 0xc5f, 0xf55, 0xe5c,
-    0x15c, 0x55, 0x35f, 0x256, 0x55a, 0x453, 0x759, 0x650,
-    0xaf0, 0xbf9, 0x8f3, 0x9fa, 0xef6, 0xfff, 0xcf5, 0xdfc,
-    0x2fc, 0x3f5, 0xff, 0x1f6, 0x6fa, 0x7f3, 0x4f9, 0x5f0,
-    0xb60, 0xa69, 0x963, 0x86a, 0xf66, 0xe6f, 0xd65, 0xc6c,
-    0x36c, 0x265, 0x16f, 0x66, 0x76a, 0x663, 0x569, 0x460,
-    0xca0, 0xda9, 0xea3, 0xfaa, 0x8a6, 0x9af, 0xaa5, 0xbac,
-    0x4ac, 0x5a5, 0x6af, 0x7a6, 0xaa, 0x1a3, 0x2a9, 0x3a0,
-    0xd30, 0xc39, 0xf33, 0xe3a, 0x936, 0x83f, 0xb35, 0xa3c,
-    0x53c, 0x435, 0x73f, 0x636, 0x13a, 0x33, 0x339, 0x230,
-    0xe90, 0xf99, 0xc93, 0xd9a, 0xa96, 0xb9f, 0x895, 0x99c,
-    0x69c, 0x795, 0x49f, 0x596, 0x29a, 0x393, 0x99, 0x190,
-    0xf00, 0xe09, 0xd03, 0xc0a, 0xb06, 0xa0f, 0x905, 0x80c,
-    0x70c, 0x605, 0x50f, 0x406, 0x30a, 0x203, 0x109, 0x0,
-];
-
-/// Complete 256-case Marching Cubes triangle edge table (Paul Bourke).
 #[rustfmt::skip]
 const TRI_TABLE: [[i32; 16]; 256] = [
     [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],

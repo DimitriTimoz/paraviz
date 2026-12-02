@@ -127,7 +127,7 @@ impl WebGpuRenderer {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("paraviz-headless-device"),
-            required_features: wgpu::Features::empty(),
+            required_features: crate::compute::contour_device_features(&adapter),
             required_limits: wgpu::Limits::default(),
             experimental_features: Default::default(),
             memory_hints: Default::default(),

@@ -941,11 +941,18 @@ fn scalar_bar_never_exceeds_half_viewport_width_in_narrow_panes() {
 #[test]
 fn gpu_contour_uploads_mutations_and_tiles_dense_outputs() {
     use paraviz_core::ArrayData;
-    let renderer = WebGpuRenderer::new_headless().expect("headless GPU");
-    let engine = GpuContourEngine::from_device(
-        Arc::new(renderer.device().clone()),
-        Arc::new(renderer.queue().clone()),
-    );
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&Default::default())).expect("headless GPU");
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits {
+            max_storage_buffer_binding_size: 128 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+    .expect("headless GPU device");
+    let engine = GpuContourEngine::from_device(Arc::new(device), Arc::new(queue));
     let mut image = ImageData::new([4; 3], [0.0; 3], [1.0; 3]);
     image
         .point_data
@@ -968,8 +975,8 @@ fn gpu_contour_uploads_mutations_and_tiles_dense_outputs() {
         8
     );
 
-    // Eighty cubed exceeds the standard 128 MiB binding with raw triangle vertices.
-    let n = 80usize;
+    // The volume fits, but the index scratch buffer and vertex output require tiling.
+    let n = 24usize;
     let samples = (0..n * n * n)
         .map(|index| ((index % n + index / n % n + index / n / n) % 2) as f32)
         .collect();
@@ -979,4 +986,20 @@ fn gpu_contour_uploads_mutations_and_tiles_dense_outputs() {
         .set_scalars(DataArray::scalars_f32("v", samples));
     let contour = engine.contour_imagedata(&dense, "v", 0.5).unwrap();
     assert_eq!(contour.num_cells(), 4 * (n - 1).pow(3));
+    assert_eq!(contour.num_points(), 3 * n * n * (n - 1));
+    let unique: std::collections::HashSet<_> = contour
+        .points
+        .iter()
+        .map(|&point| point.map(f32::to_bits))
+        .collect();
+    assert_eq!(
+        unique.len(),
+        contour.num_points(),
+        "tile seams must be welded"
+    );
+    assert!(contour.polys.iter().all(|triangle| {
+        triangle
+            .iter()
+            .all(|&id| (id as usize) < contour.num_points())
+    }));
 }

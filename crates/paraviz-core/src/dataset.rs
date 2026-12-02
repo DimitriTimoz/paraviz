@@ -186,6 +186,20 @@ impl CellList {
         }
     }
 
+    /// Appends a slice of triangles, copying indices in bulk for a uniform triangle list.
+    pub fn extend_triangles(&mut self, triangles: &[[u32; 3]]) {
+        if triangles.is_empty() {
+            return;
+        }
+        if self.offsets.is_empty() && (self.uniform_stride == 3 || self.connectivity.is_empty()) {
+            self.uniform_stride = 3;
+            self.connectivity
+                .extend_from_slice(bytemuck::cast_slice(triangles));
+        } else {
+            self.extend(triangles.iter().copied());
+        }
+    }
+
     /// Appends a cell given its vertex index slice.
     #[inline]
     pub fn push(&mut self, cell: impl AsRef<[u32]>) {
