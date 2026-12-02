@@ -867,6 +867,7 @@ name = "paraviz-io"
 version = "0.3.0"
 dependencies = [
  "base64",
+ "bytemuck",
  "flate2",
  "glam",
  "hdf5-reader",
@@ -875,6 +876,7 @@ dependencies = [
  "paraviz-core",
  "png",
  "quick-xml",
+ "rustc-hash 2.1.3",
  "serde",
  "serde_json",
  "thiserror",

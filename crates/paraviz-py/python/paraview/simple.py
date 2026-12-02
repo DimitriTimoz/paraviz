@@ -785,6 +785,10 @@ FILTERS = {
     "ExtractSurface": ("ExtractSurface", {
         "ComputeNormals": (("compute_normals",), _b), "PassPointData": _IGNORE, "PassCellData": _IGNORE,
     }),
+    "Decimate": ("Decimate", {
+        "TargetReduction": (("target_reduction",), _f), "PreserveTopology": (("preserve_boundaries",), _b),
+        "FeatureAngle": _IGNORE, "Splitting": _IGNORE, "PreSplitMesh": _IGNORE, "BoundaryVertexDeletion": _IGNORE,
+    }),
     "DecimatePro": ("Decimate", {
         "TargetReduction": (("target_reduction",), _f), "PreserveTopology": (("preserve_boundaries",), _b),
         "FeatureAngle": _IGNORE, "Splitting": _IGNORE, "PreSplitMesh": _IGNORE, "BoundaryVertexDeletion": _IGNORE,
