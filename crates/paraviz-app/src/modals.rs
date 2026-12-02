@@ -1330,10 +1330,10 @@ pub fn native_save_file(
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn spawn_wasm_open_dialog(
-    queue: std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>,
-    json_only: bool,
-) {
+pub type WasmOpenQueue = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+#[cfg(target_arch = "wasm32")]
+pub fn spawn_wasm_open_dialog(queue: WasmOpenQueue, json_only: bool) {
     wasm_bindgen_futures::spawn_local(async move {
         let mut dlg = rfd::AsyncFileDialog::new();
         if json_only {
