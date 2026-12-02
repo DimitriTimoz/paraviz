@@ -270,3 +270,46 @@ RAYON_NUM_THREADS=8 /usr/bin/time -lp target/release/examples/benchmark_compare_
 ```
 
 Each native process runs one warm-up and 15 trials. For filters, disk load happens before timing. Maximum RSS measures the process across the whole run, including input and allocator retention.
+
+## Global application comparison (ParaView 6.2.1 vs ParaViz)
+
+Beyond contour and regular-grid resampling, [`examples/benchmark_global.py`](../examples/benchmark_global.py) compares ParaView 6.2.1 (`VTK_SMP_BACKEND_IN_USE=TBB`, `VTK_SMP_MAX_THREADS=8`) and ParaViz (`RAYON_NUM_THREADS=8`) on Apple M1 (macOS 26.2, 16 GiB RAM) across cold startup, procedural sources, filters, I/O, offscreen 720p rendering, and end-to-end process peak RSS.
+
+### Cold startup and end-to-end peak memory
+
+Measured in fresh processes via `/usr/bin/time -l`:
+
+| Workload | ParaView 6.2.1 time | ParaViz time | Speedup | ParaView 6.2.1 Peak RSS | ParaViz Peak RSS | Memory reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold import (`paraview.simple`) | 12.06 s | 0.16 s | 75.4× | 323.6 MB | 29.8 MB | 10.9× |
+| Native CLI (`paraviz --help`) | — | 0.02 s | — | — | 8.3 MB | — |
+| Load 193³ VTI + Contour + Render 720p | 12.10 s | 0.37 s | 32.7× | 615.1 MB | 325.6 MB | 1.89× |
+| Load 193³ VTI + Calculator | 4.39 s | 0.13 s | 33.8× | 416.0 MB | 121.1 MB | 3.44× |
+| Load 97³ VTI + Contour + Decimate 50% | 5.12 s | 0.47 s | 10.9× | 394.8 MB | 141.7 MB | 2.79× |
+
+### Cross-engine operation medians (`examples/benchmark_global.py`, 1 warmup, 3 repeats)
+
+| Operation | ParaView 6.2.1 (ms) | ParaViz (ms) | Ratio (ParaView / ParaViz) |
+| --- | ---: | ---: | ---: |
+| `source/wavelet-128` | 28.22 | 0.73 | 38.7× |
+| `source/sphere-256x256` | 3.40 | 1.03 | 3.30× |
+| `filter/slice-poly-waves-193` | 5.06 | 2.63 | 1.92× |
+| `filter/threshold-image-64` | 17.71 | 10.07 | 1.76× |
+| `filter/calculator-193` | 186.57 | 43.41 | 4.30× |
+| `filter/decimate-waves-97` | 1,125.74 | 403.38 | 2.79× |
+| `filter/smooth-waves-97-10iter` | 245.32 | 31.29 | 7.84× |
+| `filter/gradient-97` | 19.58 | 6.30 | 3.11× |
+| `io/write-vtp-waves-97` | 240.06 | 163.55 | 1.47× |
+| `io/write-stl-waves-97` | 490.37 | 307.42 | 1.60× |
+| `io/read-stl-waves-97` | 133.06 | 21.44 | 6.21× |
+| `render/warm-png-720p` | 91.23 | 46.90 | 1.94× |
+| `filter/slice-oblique-193` | 2.51 | 32.23 | 0.08× |
+| `filter/clip-plane-poly-waves-97` | 4.56 | 16.93 | 0.27× |
+| `io/read-vtp-waves-97` | 6.35 | 44.96 | 0.14× |
+| `io/read-vtk-legacy-waves-97` | 7.00 | 112.01 | 0.06× |
+
+Key global optimizations implemented:
+- **Core & UI (`paraviz-core`, `paraviz-app`)**: O(1) `DataSet::memory_bytes()` via flat `CellList` lengths, zero-copy `DataArray::as_f32_slice()` and fast `to_scalar_f32` / `F64` `range()`, cached inspector/display/histogram stats in `paraviz-app` (eliminating 60 FPS O(N) scans), and `Arc::ptr_eq` shallow comparison for undo history snapshots.
+- **Filters (`paraviz-filters`)**: Chunked vectorized `CalculatorFilter` evaluator with step-wise `ImageData` coordinates, flat intrusive linked-list adjacency + parallel edge sorting + 24-byte `HeapItem` in `DecimateFilter`, parallel zero-alloc `PolyData` slicing in `SliceFilter`, parallel `ExtractSurface` boundary face sorting, and single-lookup `StreamTracerFilter` RK4/RK45 integration.
+- **I/O (`paraviz-io`)**: Chunked streaming Base64 encoding and zero-copy little-endian array slices in VTK XML writer, trimmed/fast-path Base64 & `<AppendedData>` detection in VTK XML reader, zero-alloc ASCII token parsing in VTK Legacy reader, `CellList` + `FxHashMap` in STL reader, and 256 KiB `BufWriter` in MetaImage/VTK writers.
+- **Render & Picking (`paraviz-render`)**: Zero-allocation direct point picking in `pick_points` without rebuilding GPU `PointInstance` buffers.
