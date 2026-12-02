@@ -431,8 +431,27 @@ fn parse_vtk_xml_bytes(bytes: &[u8], base_dir: &Path, allow_references: bool) ->
                             if let (Some(conn), Some(offs)) =
                                 (piece_polys.0.take(), piece_polys.1.take())
                             {
-                                poly.polys
-                                    .extend(split_connectivity(&conn, &offs, piece_point_base));
+                                let mut prev = 0usize;
+                                if piece_point_base == 0 {
+                                    for &end_u32 in &offs {
+                                        let end = (end_u32 as usize).min(conn.len());
+                                        if end > prev {
+                                            poly.polys.push(&conn[prev..end]);
+                                        }
+                                        prev = end;
+                                    }
+                                } else {
+                                    let mut buf = Vec::with_capacity(8);
+                                    for &end_u32 in &offs {
+                                        let end = (end_u32 as usize).min(conn.len());
+                                        if end > prev {
+                                            buf.clear();
+                                            buf.extend(conn[prev..end].iter().map(|&v| v + piece_point_base));
+                                            poly.polys.push(&buf);
+                                        }
+                                        prev = end;
+                                    }
+                                }
                             }
                         } else if file_type == "UnstructuredGrid" {
                             if let (Some(conn), Some(offs), Some(types)) = (
@@ -440,11 +459,10 @@ fn parse_vtk_xml_bytes(bytes: &[u8], base_dir: &Path, allow_references: bool) ->
                                 piece_cells.1.take(),
                                 piece_cells.2.take(),
                             ) {
-                                for (i, cell) in
-                                    split_connectivity(&conn, &offs, piece_point_base)
-                                        .into_iter()
-                                        .enumerate()
-                                {
+                                let mut prev = 0usize;
+                                let mut buf = Vec::with_capacity(16);
+                                for (i, &end_u32) in offs.iter().enumerate() {
+                                    let end = (end_u32 as usize).min(conn.len());
                                     let tid = *types.get(i).ok_or_else(|| {
                                         IoError::InvalidData(
                                             "VTU cell types shorter than offsets".into(),
@@ -455,7 +473,14 @@ fn parse_vtk_xml_bytes(bytes: &[u8], base_dir: &Path, allow_references: bool) ->
                                             "Unsupported VTK cell type ID {tid}"
                                         ))
                                     })?;
-                                    ugrid.push_cell(ct, &cell);
+                                    if piece_point_base == 0 {
+                                        ugrid.push_cell(ct, &conn[prev..end]);
+                                    } else {
+                                        buf.clear();
+                                        buf.extend(conn[prev..end].iter().map(|&v| v + piece_point_base));
+                                        ugrid.push_cell(ct, &buf);
+                                    }
+                                    prev = end;
                                 }
                             }
                         } else if file_type == "RectilinearGrid" {
@@ -1122,12 +1147,18 @@ fn route_decoded_array(
             _ => {}
         },
         XmlSection::Points => {
-            let flat = arr.data.to_f32_vec();
-            let pts: Vec<[f32; 3]> = flat.as_chunks::<3>().0.to_vec();
+            let owned_flat;
+            let slice: &[f32] = if let ArrayData::F32(v) = &arr.data {
+                v
+            } else {
+                owned_flat = arr.data.to_f32_vec();
+                &owned_flat
+            };
+            let pts = slice.as_chunks::<3>().0;
             match file_type {
-                "PolyData" => poly.points.extend(pts),
-                "StructuredGrid" => sgrid.points.extend(pts),
-                "UnstructuredGrid" => ugrid.points.extend(pts),
+                "PolyData" => poly.points.extend_from_slice(pts),
+                "StructuredGrid" => sgrid.points.extend_from_slice(pts),
+                "UnstructuredGrid" => ugrid.points.extend_from_slice(pts),
                 _ => {}
             }
         }
