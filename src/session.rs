@@ -1801,6 +1801,9 @@ impl ParaViz {
 
     /// Generates an executable Rust code snippet reproducing the current pipeline via the `paraviz` API
     /// (equivalent to ParaView's Python Trace).
+    ///
+    /// The generated PNG export uses the scene's top and bottom background
+    /// colors and its background transparency setting.
     pub fn to_rust_trace(&self) -> String {
         fn raw_str(s: &str) -> String {
             let mut hashes = "#".to_string();
@@ -1898,6 +1901,10 @@ impl ParaViz {
         out.push_str(&format!(
             "    pv.camera.fov_y_deg = {:.2};\n",
             self.camera.fov_y_deg
+        ));
+        out.push_str(&format!(
+            "    pv.settings.bg_top = {:?};\n    pv.settings.bg_bottom = {:?};\n    pv.settings.transparent_background = {};\n",
+            self.settings.bg_top, self.settings.bg_bottom, self.settings.transparent_background
         ));
         out.push_str(&format!(
             "    pv.settings.edl_enabled = {};\n    pv.settings.msaa_samples = {};\n",

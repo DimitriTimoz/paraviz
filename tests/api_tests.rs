@@ -48,6 +48,19 @@ fn fluent_pipeline_render_and_state_roundtrip() {
 }
 
 #[test]
+fn rust_trace_preserves_background_settings() {
+    let mut pv = ParaViz::new();
+    pv.settings.bg_top = [1.0, 0.125, 0.25];
+    pv.settings.bg_bottom = [0.0, 0.5, 0.875];
+    pv.settings.transparent_background = true;
+
+    let trace = pv.to_rust_trace();
+    assert!(trace.contains("pv.settings.bg_top = [1.0, 0.125, 0.25];"));
+    assert!(trace.contains("pv.settings.bg_bottom = [0.0, 0.5, 0.875];"));
+    assert!(trace.contains("pv.settings.transparent_background = true;"));
+}
+
+#[test]
 fn all_demo_presets_render_cleanly() {
     for preset in DemoPreset::ALL {
         let mut pv = preset.build().expect("demo preset build");

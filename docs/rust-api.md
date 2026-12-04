@@ -75,6 +75,20 @@ Use `pv.display(node_id)?` to configure the style without changing visibility.
 
 For every underlying `ActorStyle`, `SceneSettings`, `Camera`, `ScalarBarConfig`, and `ViewportAnnotation` field, see [Rendering, Style & Scene Parameters](rendering-and-scene.md).
 
+### Viewport and PNG background
+
+Set `pv.settings.bg_top` and `pv.settings.bg_bottom` with linear RGB values in
+the range `0.0..=1.0`. Use the same values for a solid color or different values
+for a vertical gradient. Set `pv.settings.transparent_background = true` to
+export a PNG with a transparent background. The generated Rust trace includes
+all three settings.
+
+```rust
+let mut pv = paraviz::ParaViz::new();
+pv.settings.bg_top = [1.0, 1.0, 1.0];
+pv.settings.bg_bottom = pv.settings.bg_top;
+```
+
 ### Session Operations
 
 | Method | Purpose |
