@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "paraviz"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "glam",
  "paraviz-core",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "paraviz-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytemuck",
  "glam",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "paraviz-filters"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "glam",
  "paraviz-core",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "paraviz-io"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64",
  "bytemuck",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "paraviz-py"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "bytemuck",
  "paraviz",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "paraviz-render"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytemuck",
  "glam",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "paraviz-sources"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "glam",
  "paraviz-core",

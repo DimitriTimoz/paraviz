@@ -11,7 +11,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["ParaViz Contributors"]
@@ -24,11 +24,11 @@ categories = ["visualization", "science", "graphics", "rendering"]
 readme = "README.md"
 
 [workspace.dependencies]
-paraviz-core = { path = "crates/paraviz-core", version = "0.3.1" }
-paraviz-sources = { path = "crates/paraviz-sources", version = "0.3.1" }
-paraviz-filters = { path = "crates/paraviz-filters", version = "0.3.1" }
-paraviz-io = { path = "crates/paraviz-io", version = "0.3.1" }
-paraviz-render = { path = "crates/paraviz-render", version = "0.3.1" }
+paraviz-core = { path = "crates/paraviz-core", version = "0.3.2" }
+paraviz-sources = { path = "crates/paraviz-sources", version = "0.3.2" }
+paraviz-filters = { path = "crates/paraviz-filters", version = "0.3.2" }
+paraviz-io = { path = "crates/paraviz-io", version = "0.3.2" }
+paraviz-render = { path = "crates/paraviz-render", version = "0.3.2" }
 
 glam = { version = "0.34", features = ["serde"] }
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -55,7 +55,7 @@ web-time = "1.1"
 
 [package]
 name = "paraviz"
-version = "0.3.1"
+version = "0.3.2"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
