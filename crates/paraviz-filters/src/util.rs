@@ -9,6 +9,7 @@ use paraviz_core::{
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const FX_HASH_K: u64 = 0x517cc1b727220a95;
 
@@ -963,21 +964,55 @@ pub(crate) enum SpatialSampler<'a> {
     Rectilinear(&'a RectilinearGrid),
     Structured {
         grid: &'a StructuredGrid,
-        accel: TetAccel<'a>,
+        accel: Arc<TetAccel>,
     },
     Unstructured {
         grid: &'a UnstructuredGrid,
-        accel: TetAccel<'a>,
+        accel: Arc<TetAccel>,
     },
 }
 
-pub(crate) struct TetAccel<'a> {
+pub(crate) struct TetAccel {
     bounds_min: Vec3,
     inv_cell_size: Vec3,
     dims: [usize; 3],
-    buckets: Vec<Vec<usize>>,
+    bucket_offsets: Vec<u32>,
+    bucket_tets: Vec<u32>,
     tets: Vec<[u32; 4]>,
-    points: &'a [[f32; 3]],
+}
+
+type TetAccelCacheEntry = (usize, Weak<DataSet>, Arc<TetAccel>);
+
+fn tet_accel_cache() -> &'static Mutex<Vec<TetAccelCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<TetAccelCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn cached_tet_accel(
+    ds: &Arc<DataSet>,
+    build: impl FnOnce() -> Result<TetAccel, PipelineError>,
+) -> Result<Arc<TetAccel>, PipelineError> {
+    let key = Arc::as_ptr(ds) as usize;
+    if let Ok(mut guard) = tet_accel_cache().lock() {
+        // Evict dropped datasets and look for an exact live Arc match.
+        guard.retain(|(_, weak, _)| weak.strong_count() > 0);
+        if let Some(pos) = guard.iter().position(|(k, weak, _)| {
+            *k == key && weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, ds))
+        }) {
+            let entry = guard.remove(pos);
+            let accel = Arc::clone(&entry.2);
+            guard.push(entry);
+            return Ok(accel);
+        }
+    }
+    let accel = Arc::new(build()?);
+    if let Ok(mut guard) = tet_accel_cache().lock() {
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push((key, Arc::downgrade(ds), Arc::clone(&accel)));
+    }
+    Ok(accel)
 }
 
 const MAX_SPATIAL_TETS: usize = 10_000_000;
@@ -991,8 +1026,8 @@ fn invalid_spatial_connectivity() -> PipelineError {
     PipelineError::ExecutionFailed("Invalid connectivity in spatial sampler".into())
 }
 
-impl<'a> TetAccel<'a> {
-    fn from_structured(sg: &'a StructuredGrid) -> Result<Self, PipelineError> {
+impl TetAccel {
+    fn from_structured(sg: &StructuredGrid) -> Result<Self, PipelineError> {
         let [nx, ny, nz] = sg.dimensions;
         let point_count = sg
             .dimensions
@@ -1038,7 +1073,7 @@ impl<'a> TetAccel<'a> {
         Self::build(&sg.points, tets)
     }
 
-    fn from_unstructured(ug: &'a UnstructuredGrid) -> Result<Self, PipelineError> {
+    fn from_unstructured(ug: &UnstructuredGrid) -> Result<Self, PipelineError> {
         let mut tets = Vec::new();
         for cell_idx in 0..ug.num_cells() {
             let ct = ug.cell_types[cell_idx];
@@ -1064,7 +1099,7 @@ impl<'a> TetAccel<'a> {
         Self::build(&ug.points, tets)
     }
 
-    fn build(points: &'a [[f32; 3]], tets: Vec<[u32; 4]>) -> Result<Self, PipelineError> {
+    fn build(points: &[[f32; 3]], tets: Vec<[u32; 4]>) -> Result<Self, PipelineError> {
         let mut bmin = Vec3::splat(f32::INFINITY);
         let mut bmax = Vec3::splat(f32::NEG_INFINITY);
         for &p in points {
@@ -1077,9 +1112,9 @@ impl<'a> TetAccel<'a> {
                 bounds_min: Vec3::ZERO,
                 inv_cell_size: Vec3::ZERO,
                 dims: [1, 1, 1],
-                buckets: vec![Vec::new()],
+                bucket_offsets: vec![0, 0],
+                bucket_tets: Vec::new(),
                 tets,
-                points,
             });
         }
 
@@ -1091,10 +1126,12 @@ impl<'a> TetAccel<'a> {
             dims[1] as f32 / extent.y,
             dims[2] as f32 / extent.z,
         );
-        let mut buckets = vec![Vec::new(); dims[0] * dims[1] * dims[2]];
+        let n_buckets = dims[0] * dims[1] * dims[2];
+        let mut counts = vec![0u32; n_buckets];
+        let mut tet_boxes: Vec<[usize; 6]> = Vec::with_capacity(tets.len());
 
         let mut entries = 0usize;
-        for (tid, tet) in tets.iter().enumerate() {
+        for tet in &tets {
             let mut tmin = Vec3::splat(f32::INFINITY);
             let mut tmax = Vec3::splat(f32::NEG_INFINITY);
             for &vi in tet {
@@ -1119,10 +1156,37 @@ impl<'a> TetAccel<'a> {
             if entries > MAX_SPATIAL_BUCKET_ENTRIES {
                 return Err(spatial_budget());
             }
+            tet_boxes.push([i0, i1, j0, j1, k0, k1]);
             for k in k0..=k1 {
+                let k_off = dims[1] * k;
                 for j in j0..=j1 {
+                    let row = dims[0] * (j + k_off);
                     for i in i0..=i1 {
-                        buckets[i + dims[0] * (j + dims[1] * k)].push(tid);
+                        counts[row + i] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut bucket_offsets = Vec::with_capacity(n_buckets + 1);
+        bucket_offsets.push(0u32);
+        let mut total = 0u32;
+        for &c in &counts {
+            total += c;
+            bucket_offsets.push(total);
+        }
+        let mut cursor = bucket_offsets[..n_buckets].to_vec();
+        let mut bucket_tets = vec![0u32; total as usize];
+        for (tid, [i0, i1, j0, j1, k0, k1]) in tet_boxes.into_iter().enumerate() {
+            let tid_u32 = tid as u32;
+            for k in k0..=k1 {
+                let k_off = dims[1] * k;
+                for j in j0..=j1 {
+                    let row = dims[0] * (j + k_off);
+                    for i in i0..=i1 {
+                        let slot = &mut cursor[row + i];
+                        bucket_tets[*slot as usize] = tid_u32;
+                        *slot += 1;
                     }
                 }
             }
@@ -1132,13 +1196,13 @@ impl<'a> TetAccel<'a> {
             bounds_min: bmin,
             inv_cell_size,
             dims,
-            buckets,
+            bucket_offsets,
+            bucket_tets,
             tets,
-            points,
         })
     }
 
-    fn locate(&self, pos: Vec3) -> Option<SampleWeights> {
+    fn locate(&self, points: &[[f32; 3]], pos: Vec3) -> Option<SampleWeights> {
         if self.tets.is_empty() {
             return None;
         }
@@ -1158,15 +1222,17 @@ impl<'a> TetAccel<'a> {
         let iy = (fy.floor() as isize).clamp(0, self.dims[1] as isize - 1) as usize;
         let iz = (fz.floor() as isize).clamp(0, self.dims[2] as isize - 1) as usize;
 
-        let bucket = &self.buckets[ix + self.dims[0] * (iy + self.dims[1] * iz)];
+        let bi = ix + self.dims[0] * (iy + self.dims[1] * iz);
+        let start = self.bucket_offsets[bi] as usize;
+        let end = self.bucket_offsets[bi + 1] as usize;
         let mut best: Option<(f64, SampleWeights)> = None;
 
-        for &tid in bucket {
-            let [a, b, c, d] = self.tets[tid];
-            let p0 = Vec3::from_array(self.points[a as usize]);
-            let p1 = Vec3::from_array(self.points[b as usize]);
-            let p2 = Vec3::from_array(self.points[c as usize]);
-            let p3 = Vec3::from_array(self.points[d as usize]);
+        for &tid in &self.bucket_tets[start..end] {
+            let [a, b, c, d] = self.tets[tid as usize];
+            let p0 = Vec3::from_array(points[a as usize]);
+            let p1 = Vec3::from_array(points[b as usize]);
+            let p2 = Vec3::from_array(points[c as usize]);
+            let p3 = Vec3::from_array(points[d as usize]);
 
             if let Some(w) = barycentric_tet(pos, p0, p1, p2, p3) {
                 let min_w = w.into_iter().fold(f64::INFINITY, f64::min);
@@ -1215,11 +1281,30 @@ impl<'a> SpatialSampler<'a> {
             DataSet::RectilinearGrid(rg) => Ok(Self::Rectilinear(rg)),
             DataSet::StructuredGrid(sg) => Ok(Self::Structured {
                 grid: sg,
-                accel: TetAccel::from_structured(sg)?,
+                accel: Arc::new(TetAccel::from_structured(sg)?),
             }),
             DataSet::UnstructuredGrid(ug) => Ok(Self::Unstructured {
                 grid: ug,
-                accel: TetAccel::from_unstructured(ug)?,
+                accel: Arc::new(TetAccel::from_unstructured(ug)?),
+            }),
+            _ => Err(PipelineError::ExecutionFailed(format!(
+                "Spatial sampling is not supported on {}",
+                ds.type_name()
+            ))),
+        }
+    }
+
+    pub(crate) fn from_arc(ds: &'a Arc<DataSet>) -> Result<Self, PipelineError> {
+        match ds.as_ref() {
+            DataSet::ImageData(img) => Ok(Self::Image(img)),
+            DataSet::RectilinearGrid(rg) => Ok(Self::Rectilinear(rg)),
+            DataSet::StructuredGrid(sg) => Ok(Self::Structured {
+                grid: sg,
+                accel: cached_tet_accel(ds, || TetAccel::from_structured(sg))?,
+            }),
+            DataSet::UnstructuredGrid(ug) => Ok(Self::Unstructured {
+                grid: ug,
+                accel: cached_tet_accel(ds, || TetAccel::from_unstructured(ug))?,
             }),
             _ => Err(PipelineError::ExecutionFailed(format!(
                 "Spatial sampling is not supported on {}",
@@ -1245,8 +1330,8 @@ impl<'a> SpatialSampler<'a> {
         match self {
             Self::Image(img) => sample_image_weights(img, pos),
             Self::Rectilinear(rg) => sample_rectilinear_weights(rg, pos),
-            Self::Structured { accel, .. } => accel.locate(pos),
-            Self::Unstructured { accel, .. } => accel.locate(pos),
+            Self::Structured { grid, accel } => accel.locate(&grid.points, pos),
+            Self::Unstructured { grid, accel } => accel.locate(&grid.points, pos),
         }
     }
 

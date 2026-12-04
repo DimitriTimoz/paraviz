@@ -80,6 +80,19 @@ pub trait Filter: Send + Sync {
         Ok(output)
     }
 
+    /// Executes with an `Arc<DataSet>` input so filters can reuse input-keyed acceleration
+    /// structures across parameter updates.
+    fn apply_arc(
+        &self,
+        input: &Arc<DataSet>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<DataSet, PipelineError> {
+        match cancel {
+            Some(cancel) => self.apply_cancellable(input.as_ref(), cancel),
+            None => self.apply(input.as_ref()),
+        }
+    }
+
     /// Whether this filter consumes the upstream source's advertised time series.
     fn uses_time_series(&self) -> bool {
         false
@@ -414,10 +427,7 @@ impl PipelineGraph {
             }
             NodeKind::Filter { filter, input } => {
                 let input = self.update_recursive(input, time, visiting, cancel)?;
-                Arc::new(match cancel {
-                    Some(cancel) => filter.apply_cancellable(&input, cancel)?,
-                    None => filter.apply(&input)?,
-                })
+                Arc::new(filter.apply_arc(&input, cancel)?)
             }
             NodeKind::MultiFilter { filter, inputs } => {
                 let upstreams = inputs

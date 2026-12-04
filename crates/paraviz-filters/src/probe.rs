@@ -8,6 +8,7 @@ use paraviz_core::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::{atomic::AtomicBool, Arc};
 
 /// Averages `cell_data` arrays onto incident points and stores them in `point_data`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -255,6 +256,25 @@ impl Filter for ProbeOverLineFilter {
     }
 
     fn apply(&self, input: &DataSet) -> Result<DataSet, PipelineError> {
+        let sampler = SpatialSampler::new(input)?;
+        self.probe_with_sampler(&sampler)
+    }
+
+    fn apply_arc(
+        &self,
+        input: &Arc<DataSet>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<DataSet, PipelineError> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(PipelineError::Cancelled);
+        }
+        let sampler = SpatialSampler::from_arc(input)?;
+        self.probe_with_sampler(&sampler)
+    }
+}
+
+impl ProbeOverLineFilter {
+    fn probe_with_sampler(&self, sampler: &SpatialSampler<'_>) -> Result<DataSet, PipelineError> {
         let n = self.resolution.max(1);
         let p1 = Vec3::from_array(self.point1);
         let p2 = Vec3::from_array(self.point2);
@@ -268,11 +288,17 @@ impl Filter for ProbeOverLineFilter {
             .collect();
         let line: Vec<u32> = (0..=n as u32).collect();
 
-        let sampler = SpatialSampler::new(input)?;
-        let weights: Vec<Option<crate::util::SampleWeights>> = points
-            .par_iter()
-            .map(|&p| sampler.sample_weights(Vec3::from_array(p)))
-            .collect();
+        let weights: Vec<Option<crate::util::SampleWeights>> = if n >= 512 {
+            points
+                .par_iter()
+                .map(|&p| sampler.sample_weights(Vec3::from_array(p)))
+                .collect()
+        } else {
+            points
+                .iter()
+                .map(|&p| sampler.sample_weights(Vec3::from_array(p)))
+                .collect()
+        };
 
         let valid_mask: Vec<u8> = weights
             .iter()

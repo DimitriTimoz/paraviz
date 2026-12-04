@@ -7,7 +7,7 @@ use paraviz_core::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
 const TILE_POINTS: usize = 8192;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024 * 1024;
@@ -37,6 +37,7 @@ impl ResampleToImageFilter {
     fn resample(
         &self,
         input: &DataSet,
+        sampler: Option<SpatialSampler<'_>>,
         cancel: Option<&AtomicBool>,
     ) -> Result<DataSet, PipelineError> {
         let bounds = input.bounds();
@@ -83,7 +84,10 @@ impl ResampleToImageFilter {
             .try_fold(1usize, usize::checked_mul)
             .ok_or_else(output_too_large)?;
         let mut output = ImageData::new(dimensions, origin, spacing);
-        let source = SpatialSampler::new(input)?;
+        let source = match sampler {
+            Some(s) => s,
+            None => SpatialSampler::new(input)?,
+        };
         let sampled = if let Some((image, values)) = image_scalar(input, dimensions) {
             sample_image_scalar(image, &output, values, count, cancel)?
         } else {
@@ -101,7 +105,7 @@ impl Filter for ResampleToImageFilter {
     }
 
     fn apply(&self, input: &DataSet) -> Result<DataSet, PipelineError> {
-        self.resample(input, None)
+        self.resample(input, None, None)
     }
 
     fn apply_cancellable(
@@ -109,7 +113,16 @@ impl Filter for ResampleToImageFilter {
         input: &DataSet,
         cancel: &AtomicBool,
     ) -> Result<DataSet, PipelineError> {
-        self.resample(input, Some(cancel))
+        self.resample(input, None, Some(cancel))
+    }
+
+    fn apply_arc(
+        &self,
+        input: &Arc<DataSet>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<DataSet, PipelineError> {
+        let sampler = SpatialSampler::from_arc(input)?;
+        self.resample(input.as_ref(), Some(sampler), cancel)
     }
 }
 
