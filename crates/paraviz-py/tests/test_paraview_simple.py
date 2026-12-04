@@ -497,6 +497,61 @@ def test_servermanager_star_import_and_slice_type():
     assert cl.ClipType.Radius == pytest.approx(2.0)
 
 
+def test_xdmf_slice_trace_with_offsets_and_visibility(tmp_path):
+    path = tmp_path / "volume.xdmf"
+    path.write_text("""<Xdmf Version="3.0"><Domain><Grid GridType="Uniform">
+      <Topology TopologyType="Tetrahedron" NumberOfElements="1">
+        <DataItem Dimensions="1 4" Format="XML">0 1 2 3</DataItem>
+      </Topology>
+      <Geometry GeometryType="XYZ">
+        <DataItem Dimensions="4 3" Format="XML">
+          -1 0 7.5  1 0 7.5  0 1 7.5  0 0 8.5
+        </DataItem>
+      </Geometry>
+      <Attribute Name="Velocity" Center="Node" AttributeType="Scalar">
+        <DataItem Dimensions="4" Format="XML">1 3 2 2</DataItem>
+      </Attribute>
+    </Grid></Domain></Xdmf>""")
+    source = XDMFReader(FileNames=[str(path)])
+    cut = Slice(registrationName="Slice1", Input=source)
+    cut.SliceType.Normal = [-1.0, 0.0, 0.0]
+    cut.SliceOffsetValues = [0.0]
+    cut.SliceType.Origin = [0.0, 0.0, 7.500000000000001]
+
+    assert not GetDisplayProperties(cut).Visibility
+    Show(cut)
+    assert not GetDisplayProperties(source).Visibility
+    data = Fetch(cut)
+    assert data.GetNumberOfCells() > 0
+    assert data.GetBounds()[:2] == pytest.approx([0.0, 0.0])
+    assert data.PointData["Velocity"].GetRange() == pytest.approx([2.0, 2.0])
+
+    cut.SliceOffsetValues = [0.25, 0.5]
+    data = Fetch(cut)
+    assert data.GetBounds()[:2] == pytest.approx([-0.5, -0.25])
+    assert data.PointData["Velocity"].GetRange() == pytest.approx([1.5, 1.75])
+    cut.SliceOffsetValues = []
+    assert Fetch(cut).GetNumberOfCells() == 0
+
+
+def test_screenshot_honors_view_use_light(tmp_path):
+    sphere = Sphere()
+    Show(sphere)
+    view = GetRenderView()
+    view.ViewSize = [120, 120]
+    ResetCamera(view)
+
+    path = tmp_path / "light.png"
+    SaveScreenshot(path, view)
+    lit = path.read_bytes()
+    view.UseLight = 0
+    SaveScreenshot(path, view)
+    assert path.read_bytes() != lit
+    view.UseLight = 1
+    SaveScreenshot(path, view)
+    assert path.read_bytes() == lit
+
+
 def test_view_camera_and_pre_show_lut_colors(tmp_path):
     view = CreateView("RenderView")
     view.Set(

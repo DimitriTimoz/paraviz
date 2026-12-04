@@ -680,6 +680,10 @@ impl PySession {
         self.inner.settings.show_axes_gizmo = visible;
     }
 
+    fn set_lighting(&mut self, enabled: bool) {
+        self.inner.settings.lighting_enabled = enabled;
+    }
+
     #[pyo3(signature = (visible, title=None, pos=None, horizontal=None))]
     fn set_scalar_bar(
         &mut self,

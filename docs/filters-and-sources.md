@@ -261,12 +261,13 @@ Parallel 256-case Marching Cubes (structured grids) and Marching Tetrahedra (`Un
 ---
 
 #### `SliceFilter` (`FilterConfig::Slice`)
-Intersects any dataset (`ImageData`, `RectilinearGrid`, `StructuredGrid`, `UnstructuredGrid`, `PolyData`, `MultiBlock`) with an infinite plane defined by `(origin, normal)`.
+Intersects any dataset (`ImageData`, `RectilinearGrid`, `StructuredGrid`, `UnstructuredGrid`, `PolyData`, `MultiBlock`) with parallel planes defined by `(origin, normal)` and the offsets.
 
 | Parameter | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `origin` | `[f32; 3]` | `[0.0, 0.0, 0.0]` | Point lying on the cut plane |
-| `normal` | `[f32; 3]` | `[0.0, 0.0, 1.0]` | Plane normal vector (normalized internally; fallback `+Z`) |
+| `normal` | `[f32; 3]` | `[1.0, 0.0, 0.0]` | Plane normal vector (normalized internally; fallback `+Z`) |
+| `offsets` | `Vec<f32>` | `[0.0]` | One cut per signed distance along the unit normal. An empty list produces empty output. |
 | `crinkle` | `bool` | `false` | `false`: smooth interpolated cut surface; `true`: extracts whole uncut cells/faces straddling the plane |
 
 ---

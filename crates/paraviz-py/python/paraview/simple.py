@@ -253,6 +253,8 @@ class _Proxy:
             cfg = _json.loads(sess.default_source_cfg_json(self._config_key))
             node = sess.add_source_cfg_json(label, _json.dumps(cfg))
 
+        # ParaView pipeline objects have no visible representation until Show().
+        sess.set_visible(node, False)
         object.__setattr__(self, "_node_id", node)
         object.__setattr__(self, "_props", {})
         _proxies[node] = self
@@ -794,7 +796,7 @@ FILTERS = {
         "SliceType": _slice_type,
         "Origin": (("origin",), _vec3), "Normal": (("normal",), _vec3),
         "CrinkleSlice": (("crinkle",), _b), "Crinkleslice": (("crinkle",), _b),  # ParaView 6.x spelling
-        "SliceOffsetValues": _IGNORE,
+        "SliceOffsetValues": (("offsets",), lambda v, _i: _iso_list(v)),
         "HyperTreeGridSlicer": _IGNORE, "GenerateTriangles": _IGNORE,
     }),
     "Threshold": ("Threshold", {
@@ -1076,6 +1078,7 @@ class RenderView:
         self.CameraParallelScale = None
         self.CameraParallelProjection = 0
         self.CameraViewAngle = None
+        self.UseLight = 1
         self.UseLightKit = None
         self.LightSwitch = None
         self.ViewTime = 0.0
@@ -1340,6 +1343,7 @@ def _sync_view(view=None):
         sess.set_background(bg1, bg2)
     if v.OrientationAxesVisibility is not None:
         sess.set_axes_gizmo(bool(v.OrientationAxesVisibility))
+    sess.set_lighting(bool(v.UseLight))
 
 
 def Render(view=None):

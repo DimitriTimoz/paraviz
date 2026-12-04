@@ -21,6 +21,13 @@ pub struct SliceFilter {
     pub origin: [f32; 3],
     pub normal: [f32; 3],
     pub crinkle: bool,
+    /// Signed distances along the unit normal for the output cuts.
+    #[serde(default = "default_offsets")]
+    pub offsets: Vec<f32>,
+}
+
+fn default_offsets() -> Vec<f32> {
+    vec![0.0]
 }
 
 impl Default for SliceFilter {
@@ -29,6 +36,7 @@ impl Default for SliceFilter {
             origin: [0.0, 0.0, 0.0],
             normal: [1.0, 0.0, 0.0],
             crinkle: false,
+            offsets: default_offsets(),
         }
     }
 }
@@ -38,7 +46,7 @@ impl SliceFilter {
         Self {
             origin,
             normal,
-            crinkle: false,
+            ..Self::default()
         }
     }
 }
@@ -51,8 +59,23 @@ impl Filter for SliceFilter {
     fn apply(&self, input: &DataSet) -> Result<DataSet, PipelineError> {
         let normal = Vec3::from_array(self.normal).normalize_or(Vec3::Z);
         let origin = Vec3::from_array(self.origin);
+        let output = match self.offsets.as_slice() {
+            [offset] => self.cut(input, origin + normal * *offset, normal),
+            offsets => {
+                let parts = offsets
+                    .iter()
+                    .map(|&offset| self.cut(input, origin + normal * offset, normal))
+                    .collect();
+                merge_polydata(parts)
+            }
+        };
+        Ok(DataSet::PolyData(output))
+    }
+}
 
-        let pd = match input {
+impl SliceFilter {
+    fn cut(&self, input: &DataSet, origin: Vec3, normal: Vec3) -> PolyData {
+        match input {
             DataSet::ImageData(img) => slice_structured(
                 img.dimensions,
                 GridPoints::Image(img),
@@ -89,16 +112,11 @@ impl Filter for SliceFilter {
                 let parts: Vec<PolyData> = mb
                     .blocks
                     .par_iter()
-                    .map(|(_, block)| match self.apply(block)? {
-                        DataSet::PolyData(pd) => Ok(pd),
-                        _ => unreachable!(),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .map(|(_, block)| self.cut(block, origin, normal))
+                    .collect();
                 merge_polydata(parts)
             }
-        };
-
-        Ok(DataSet::PolyData(pd))
+        }
     }
 }
 

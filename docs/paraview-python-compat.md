@@ -55,12 +55,16 @@ directly, and `UpdatePipeline()` / `Render()` evaluate and render through WebGPU
   `PointDataToCellData`, `FeatureEdges`, `Connectivity`, `Shrink`, `CellCenters`, `Reflect`,
   `Normals`, `Elevation`, `Triangulate`, `Clean`, `ExtractEdges`, `Delaunay2D`, `Delaunay3D`,
   `ExtractBlock`, `TemporalStatistics`.
+  For planar `Slice`, set `SliceType.Origin`, `SliceType.Normal`, and optionally
+  `SliceOffsetValues` for one cut per signed distance along the unit normal.
 - **Representation**: `Show` / `Hide` / `HideAll`, `GetDisplayProperties` (`Representation`,
   `ColorArrayName`, `Opacity`, `LineWidth`, `PointSize`, `DiffuseColor`, `EdgeColor`,
   `Visibility`), `ColorBy` (incl. `('POINTS','VEL','Magnitude')`), `GetColorTransferFunction`
   (`ApplyPreset`, `RGBPoints`, `RescaleTransferFunction`, `InvertTransferFunction`).
+  Pipeline objects start hidden. Use `Show(proxy, view)` to display them.
 - **Views**: `GetRenderView`, `GetActiveView`, `GetViews`, `CreateView`, `Render`,
   `RenderAllViews`, `ResetCamera`, `SaveScreenshot`, `SaveAnimation` (GIF), `ViewSize`.
+  Set `view.UseLight = 0` to render surfaces and volumes without lighting.
 - **Pipeline management**: `GetSources`, `GetFilters`, `Delete`, `RenameSource`, `SaveData`,
   `proxy.UpdatePipeline()`, `proxy.GetDataInformation()` (point/cell arrays, ranges, bounds,
   counts), state save/restore via the underlying `paraviz.Session`.
@@ -103,7 +107,7 @@ directly, and `UpdatePipeline()` / `Render()` evaluate and render through WebGPU
   (ANSYS `.cas/.dat`, STEP/IGES) remain out of scope — see
   [Differences from Classic ParaView](differences-from-paraview.md).
 - Properties that have no ParaViz equivalent are accepted and stored but ignored
-  (marked `_IGNORE` in the property maps). Call `SetStrictCompatibility(True)` to raise for unsupported and unknown pipeline properties and plugin loading. Use this mode to catch unsupported settings such as `Threshold.SelectedComponent` and `Slice.SliceOffsetValues` when porting a script.
+  (marked `_IGNORE` in the property maps). Call `SetStrictCompatibility(True)` to raise for unsupported and unknown pipeline properties and plugin loading. Use this mode to catch unsupported settings such as `Threshold.SelectedComponent` when porting a script.
 - `Render()` requires a WebGPU adapter (native GPU or software Vulkan). Check with
   `paraviz.Session.gpu_available()`.
 - The wheel installs top-level `paraview`, `vtk` and `vtkmodules` packages: use a dedicated

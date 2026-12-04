@@ -134,6 +134,7 @@ Used when `ActorStyle::representation == Representation::Volume`. Uploaded to GP
 | `bg_bottom` | `[f32; 3]` | `[0.27, 0.32, 0.41]` | Linear RGB color at bottom of viewport skybox gradient |
 | `show_axes_gizmo` | `bool` | `true` | Draws interactive 3D X/Y/Z orientation triad in corner |
 | `show_bounding_box` | `bool` | `false` | Draws wireframe world-space bounding box of visible scene |
+| `lighting_enabled` | `bool` | `true` | Applies scene lighting to surfaces and enables per-actor volume shading |
 | `show_axes_grid` | `bool` | `false` | Draws ParaView-style 3D Cube Axes Grid with numeric tick marks (`X/Y/Z`) around visible scene bounds |
 | `transparent_background` | `bool` | `false` | Clears background with `alpha = 0.0` (suppresses skybox) for transparent PNG & GIF exports |
 | `show_scalar_bar` | `bool` | `false` | Enables the Scalar Color Bar legend in viewport and PNG/GIF exports |

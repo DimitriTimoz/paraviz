@@ -250,6 +250,9 @@ pub struct SceneSettings {
     pub bg_bottom: [f32; 3],
     pub show_axes_gizmo: bool,
     pub show_bounding_box: bool,
+    /// Shade surfaces and volumes with scene lights.
+    #[serde(default = "lighting_enabled_by_default")]
+    pub lighting_enabled: bool,
     #[serde(default)]
     pub show_axes_grid: bool,
     /// Clear background to alpha=0 (no skybox) for transparent PNG/GIF exports.
@@ -282,6 +285,7 @@ impl Default for SceneSettings {
             bg_bottom: [0.27, 0.32, 0.41],
             show_axes_gizmo: true,
             show_bounding_box: false,
+            lighting_enabled: lighting_enabled_by_default(),
             show_axes_grid: false,
             transparent_background: false,
             show_scalar_bar: false,
@@ -294,6 +298,10 @@ impl Default for SceneSettings {
             msaa_samples: 1,
         }
     }
+}
+
+fn lighting_enabled_by_default() -> bool {
+    true
 }
 
 /// Interactive 3D viewport widget overlays rendered as crisp wireframe/translucent guides.

@@ -845,6 +845,7 @@ impl WebGpuRenderer {
                 key_world,
                 fill_world,
                 back_world,
+                scene.settings.lighting_enabled,
                 [width as f32, height as f32],
                 (smin as f32, smax as f32),
             );

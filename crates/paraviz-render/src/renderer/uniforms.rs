@@ -339,6 +339,7 @@ pub(super) fn write_actor_uniforms(
     light_dir: Vec3,
     fill_light_dir: Vec3,
     back_light_dir: Vec3,
+    lighting_enabled: bool,
     viewport_size: [f32; 2],
     scalar_range: (f32, f32),
 ) {
@@ -349,6 +350,11 @@ pub(super) fn write_actor_uniforms(
 
     match &cached.geometry {
         CachedGeometry::SurfaceIndexed { .. } | CachedGeometry::SurfaceEdges { .. } => {
+            let (ambient, diffuse, specular) = if lighting_enabled {
+                (style.ambient, (1.0 - style.ambient).max(0.2), style.specular)
+            } else {
+                (1.0, 0.0, 0.0)
+            };
             let data = SurfaceUniforms {
                 view_proj: view_proj.to_cols_array_2d(),
                 model: Mat4::IDENTITY.to_cols_array_2d(),
@@ -363,9 +369,9 @@ pub(super) fn write_actor_uniforms(
                 scalar_max: scalar_range.1,
                 use_colormap,
                 log_scale: u32::from(style.colormap.log_scale),
-                ambient: style.ambient,
-                diffuse: (1.0 - style.ambient).max(0.2),
-                specular: style.specular,
+                ambient,
+                diffuse,
+                specular,
                 shininess: style.shininess,
                 opacity: style.opacity,
                 edge_width: style.edge_width,
@@ -459,7 +465,7 @@ pub(super) fn write_actor_uniforms(
                 scalar_max: vmax,
                 step_world,
                 unit_distance: style.volume_tf.scalar_opacity_unit_distance.max(1e-4),
-                shading: u32::from(style.volume_shading),
+                shading: u32::from(lighting_enabled && style.volume_shading),
                 log_scale: u32::from(style.volume_tf.color_map.log_scale),
                 opacity: style.opacity,
                 max_steps,

@@ -236,7 +236,7 @@ fn test_slice_filter_smooth_and_crinkle() {
     let slice = SliceFilter {
         origin: [0.25, 0.0, 0.0],
         normal: [1.0, 1.0, 0.0],
-        crinkle: false,
+        ..Default::default()
     };
     let out = slice.apply(&DataSet::ImageData(img.clone())).unwrap();
     let pd = out.as_poly_data().unwrap();
