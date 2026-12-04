@@ -114,11 +114,25 @@ def _scalar_name(v):
 
 
 def _component_of(v):
-    """('POINTS', 'VEL', 'Magnitude') -> None; ('POINTS','VEL',2) -> 2."""
+    """('POINTS', 'VEL', 'Magnitude') -> None; ('POINTS','VEL',2) -> 2; 'X'/'Y'/'Z' -> 0/1/2."""
     if isinstance(v, (list, tuple)) and len(v) >= 3:
         c = v[2]
+        if c is None:
+            return None
         if isinstance(c, str):
-            return None if c.lower() in ("magnitude", "") else None
+            low = c.strip().lower()
+            if low in ("magnitude", ""):
+                return None
+            if low in ("x", "0"):
+                return 0
+            if low in ("y", "1"):
+                return 1
+            if low in ("z", "2"):
+                return 2
+            try:
+                return int(low)
+            except ValueError:
+                return None
         return int(c)
     return None
 
@@ -1449,6 +1463,10 @@ class DisplayProperties:
         for k, v in kwargs.items():
             setattr(self, k, v)
         return self
+
+    def ColorBy(self, value=None, separate=False):
+        """ColorBy(['POINTS', 'RTData', 'Magnitude']) method alias on DisplayProperties."""
+        return ColorBy(self, value, separate=separate)
 
     # -- setters/getters ----------------------------------------------------
     @property

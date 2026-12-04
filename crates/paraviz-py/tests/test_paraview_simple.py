@@ -641,3 +641,19 @@ def test_paraviz_version_matches_package_metadata():
     import paraviz
 
     assert paraviz.__version__ == importlib.metadata.version("paraviz")
+
+
+def test_display_properties_color_by_method_and_component():
+    from paraview.simple import GetDisplayProperties, Show, Sphere
+
+    sphere = Sphere()
+    display = Show(sphere)
+    assert isinstance(display, type(GetDisplayProperties(sphere)))
+    display.ColorBy(["POINTS", "Normals", "X"])
+    style = display._style()
+    assert style["color_by"]["PointScalar"]["array"] == "Normals"
+    assert style["color_by"]["PointScalar"]["component"] == 0
+    display.ColorBy(["POINTS", "Normals", "Magnitude"])
+    assert display._style()["color_by"]["PointScalar"]["component"] is None
+    display.ColorBy(None)
+    assert "Solid" in display._style()["color_by"]
