@@ -7,6 +7,6 @@ A `paraview.simple`-compatible API ships alongside in the top-level
 
 from ._paraviz import Session
 
-__version__ = "0.2.19"
+__version__ = "0.2.20"
 
 __all__ = ["Session", "__version__"]
