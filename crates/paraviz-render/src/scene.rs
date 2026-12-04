@@ -10,25 +10,39 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Representation {
     #[default]
+    /// Shaded polygonal surface, including extracted boundaries of volume grids.
     Surface,
+    /// Surface with mesh edges drawn over it.
     SurfaceWithEdges,
+    /// Draws mesh edges as screen-space lines.
     Wireframe,
+    /// Draws sample positions as point markers.
     Points,
+    /// Draws soft, Gaussian point markers.
     PointGaussian,
+    /// Raymarches supported volume data through a color and opacity transfer function.
     Volume,
+    /// Draws the dataset's bounding box.
     Outline,
 }
 
 /// How an actor's geometry is colored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ColorBy {
+    /// A fixed RGBA color with channels in the nominal range `0.0..=1.0`.
     Solid([f32; 4]),
+    /// Scalar mapping with values attached to points and interpolated across primitives.
     PointScalar {
+        /// Name of the point-data array.
         array: String,
+        /// Zero-based component, or `None` to use the scalar value or vector magnitude.
         component: Option<usize>,
     },
+    /// Scalar mapping with a value attached to each cell.
     CellScalar {
+        /// Name of the cell-data array.
         array: String,
+        /// Zero-based component, or `None` to use the scalar value or vector magnitude.
         component: Option<usize>,
     },
 }
@@ -42,23 +56,41 @@ impl Default for ColorBy {
 /// Visual appearance and shading properties for a [`SceneActor`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActorStyle {
+    /// Includes this actor in drawing and scene bounds.
     pub visible: bool,
+    /// Representation used to draw the actor.
     pub representation: Representation,
+    /// Constant color or dataset attribute selected for scalar mapping.
     pub color_by: ColorBy,
+    /// Color ramp for scalar-colored geometry.
     pub colormap: ColorMap,
+    /// Fixed bounds for scalar-colored geometry when automatic scaling is disabled.
     pub scalar_range: (f64, f64),
+    /// Computes the displayed scalar range from the selected data.
     pub auto_range: bool,
+    /// Global opacity multiplier in the range `0.0..=1.0`.
     pub opacity: f32,
+    /// Screen-space point size in pixels.
     pub point_size: f32,
+    /// Screen-space line width in pixels.
     pub line_width: f32,
+    /// Color of the edge overlay in `SurfaceWithEdges`.
     pub edge_color: [f32; 4],
+    /// Thickness of the edge overlay in pixels.
     pub edge_width: f32,
+    /// Strength of specular highlights.
     pub specular: f32,
+    /// Specular exponent. Larger values produce tighter highlights.
     pub shininess: f32,
+    /// Ambient contribution to surface lighting.
     pub ambient: f32,
+    /// Lights both orientations of a surface.
     pub two_sided: bool,
+    /// Maps volume scalars to color and opacity during raymarching.
     pub volume_tf: TransferFunction,
+    /// Volume raymarch stride relative to the smallest voxel spacing.
     pub volume_step_size: f32,
+    /// Enables volume shading when scene lighting is enabled.
     pub volume_shading: bool,
     /// Optional live 3D clipping plane `(origin, normal)` applied during volume raymarching.
     #[serde(default)]
@@ -168,9 +200,13 @@ impl ActorStyle {
 /// A renderable dataset instance paired with its display style.
 #[derive(Debug, Clone)]
 pub struct SceneActor {
+    /// Unique render-cache key. Use distinct IDs for distinct actors sharing a renderer.
     pub id: u64,
+    /// Human-readable label.
     pub name: String,
+    /// Shared geometry and attributes for this instance.
     pub dataset: Arc<DataSet>,
+    /// Rendering parameters for this instance.
     pub style: ActorStyle,
 }
 
@@ -254,9 +290,13 @@ impl Default for ViewportAnnotation {
 /// Global viewport rendering settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneSettings {
+    /// Linear RGB color at the top of the background.
     pub bg_top: [f32; 3],
+    /// Linear RGB color at the bottom of the background. Match the top for a solid color.
     pub bg_bottom: [f32; 3],
+    /// Draws the orientation axes in the viewport corner.
     pub show_axes_gizmo: bool,
+    /// Draws a world-space bounding box around visible data.
     pub show_bounding_box: bool,
     /// Shade surfaces and volumes with scene lights.
     #[serde(default = "lighting_enabled_by_default")]
@@ -281,8 +321,11 @@ pub struct SceneSettings {
     /// User-defined 2D viewport text annotations.
     #[serde(default)]
     pub annotations: Vec<ViewportAnnotation>,
+    /// Enables the Eye-Dome Lighting depth contrast pass.
     pub edl_enabled: bool,
+    /// Strength of Eye-Dome Lighting when enabled.
     pub edl_strength: f32,
+    /// Multisampling request. Use `1` for single-sample rendering or `4` for MSAA.
     pub msaa_samples: u32,
 }
 

@@ -4,6 +4,18 @@
 //! 3D raycast picking, GPU compute Marching Cubes contouring, and a cached headless/live
 //! [`WebGpuRenderer`] supporting Surface, SurfaceWithEdges, Wireframe, Points (sphere impostors),
 //! Volume raymarching, Outline, 3D Viewport Widgets, Eye-Dome Lighting, 4x MSAA, and 3D Axes Gizmo.
+//!
+//! Build a [`RenderScene`] from a camera, visual settings and [`SceneActor`]s.
+//! Each actor holds a shared dataset and controls its own representation and
+//! scalar mapping. A renderer caches uploaded geometry by actor ID. Keep IDs
+//! stable across frames and unique for actors that share a renderer.
+//!
+//! Use [`WebGpuRenderer::new_headless`] for offscreen rendering. Read pixels
+//! with [`WebGpuRenderer::render_to_rgba`], write a file with
+//! [`WebGpuRenderer::render_to_png`], or retain the result on the GPU with
+//! [`WebGpuRenderer::render_to_texture`]. If your application already has a
+//! WebGPU device and queue, use [`WebGpuRenderer::from_device`] and render to
+//! your own color view with [`WebGpuRenderer::render_to_view`].
 
 pub mod camera;
 pub mod compute;

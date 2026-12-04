@@ -12,6 +12,17 @@
 //! - Binary glTF 2.0 export (`.glb`)
 //! - Mesh formats (`.stl` ASCII & Binary, `.obj`, `.ply` ASCII & Binary LE/BE)
 //! - Delimited point clouds (`.csv`, `.tsv`)
+//!
+//! Use [`read_dataset`] for automatic reader selection, or
+//! [`read_dataset_with_reader`] to request a specific format and learn which
+//! reader was used. [`VtkFileSource`] exposes file input to a pipeline
+//! and reads a requested frame for supported time-series formats.
+//!
+//! [`write_dataset`] selects an encoder by extension. Choose a format that
+//! supports the input geometry and attributes. A mesh export such as STL can
+//! represent a polygonal surface but cannot preserve a volumetric grid and its
+//! field arrays. Use VTK XML when preserving the original dataset type and
+//! arrays matters.
 
 pub mod abaqus;
 pub mod cgns;
@@ -549,6 +560,10 @@ pub fn filter_dataset_arrays(
 /// Reads a dataset like [`read_dataset_with_reader`], but only keeps the selected point/cell
 /// arrays (`None` = load all, matching ParaView's `PointArrayStatus` / `CellArrayStatus`).
 /// XDMF skips reading unselected arrays entirely; other formats are post-filtered after loading.
+///
+/// `Some(vec![])` drops every array for that association. Geometry and topology
+/// still load. Selection applies independently to point and cell data and
+/// compares each array's name exactly.
 pub fn read_dataset_with_reader_and_selection(
     path: impl AsRef<Path>,
     reader: DatasetReader,

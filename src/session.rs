@@ -87,7 +87,18 @@ impl Source for InMemorySource {
     }
 }
 
-/// Serializable source configuration mirroring ParaView's Sources & Readers.
+/// Recipe for a reproducible source or reader.
+///
+/// Pass it to [`ParaViz::add_source_cfg`] to create a node, or to
+/// [`ParaViz::update_source_cfg`] to change an existing node while keeping its
+/// identity and downstream links. The session keeps the recipe for state saves.
+/// For an already constructed dataset use [`ParaViz::add_dataset`]. Custom
+/// algorithms can implement [`Source`] and use [`ParaViz::add_source`].
+///
+/// `File` chooses a reader automatically. For explicit reader selection or
+/// attribute filtering, use `FileWithReader`. For each association, `None`
+/// selects every array and `Some(vec![])` selects none. XDMF skips disabled
+/// attributes at read time. Other readers may load them before filtering.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SourceConfig {
     Sphere(SphereSource),
@@ -211,7 +222,17 @@ impl SourceConfig {
     }
 }
 
-/// Serializable filter configuration mirroring ParaView's Filters menu.
+/// Recipe for a built-in pipeline filter.
+///
+/// Use [`ParaViz::add_filter_cfg`] to attach it to an input node, or
+/// [`ParaViz::update_filter_cfg`] to replace a recipe in place. Each variant
+/// holds the typed parameters of the corresponding algorithm. The session
+/// can serialize those parameters and reconstruct the live connections.
+///
+/// Filters typically differ in which dataset variants and attribute associations
+/// they accept. Registration links nodes. Evaluation resolves array names and
+/// determines whether the input data can be processed. Multi-input helpers such
+/// as [`ParaViz::resample_with_dataset`] take each input as a separate node ID.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FilterConfig {
     ExtractSurface(ExtractSurface),
@@ -366,6 +387,11 @@ pub enum NodeKindConfig {
 pub type NodeIdSerialized = u64;
 
 /// Metadata and display state for a single pipeline node.
+///
+/// [`Self::dataset`] reads the stored output without running the pipeline.
+/// Use [`ParaViz::evaluate`] to obtain the output at the active time. Modify
+/// algorithm parameters through the session's configuration methods so its
+/// dependency graph and output caches are updated together.
 #[derive(Debug, Clone)]
 pub struct SessionNode {
     pub id: NodeId,
@@ -388,22 +414,46 @@ impl SessionNode {
     }
 }
 
-/// Fluent display-style builder returned by [`ParaViz::show`].
+/// A mutable handle to a single node's presentation.
+///
+/// [`ParaViz::show`] makes the node visible. [`ParaViz::display`] provides the
+/// same handle while retaining its current visibility. Methods take and return
+/// the handle for chaining. They change how the scene renders the node's output
+/// while leaving its algorithms and data intact.
+///
+/// ```
+/// use paraviz::prelude::*;
+///
+/// let mut session = ParaViz::new();
+/// let node = session.add_source("Wavelet", WaveletSource::default());
+/// session.hide(node);
+/// session.display(node)?
+///     .representation(Representation::Surface)
+///     .color_by_point("RTData")
+///     .colormap(ColorMapPreset::Inferno)
+///     .scalar_range(50.0, 200.0);
+/// assert!(!session.node(node)?.style.visible);
+/// # Ok::<(), paraviz::SessionError>(())
+/// ```
 pub struct DisplayHandle<'a> {
     node: &'a mut SessionNode,
 }
 
 impl<'a> DisplayHandle<'a> {
+    /// Sets whether this node is included in the scene. Hidden outputs can still feed filters.
     pub fn visible(self, visible: bool) -> Self {
         self.node.style.visible = visible;
         self
     }
 
+    /// Chooses how the output is drawn. For example, use `Wireframe` for edges or
+    /// `Volume` to raymarch a compatible image dataset.
     pub fn representation(self, repr: Representation) -> Self {
         self.node.style.representation = repr;
         self
     }
 
+    /// Uses a built-in colormap for scalar-colored geometry and the volume transfer function.
     pub fn colormap(self, preset: ColorMapPreset) -> Self {
         let cm = ColorMap::from_preset(preset);
         self.node.style.colormap = cm.clone();
@@ -411,12 +461,14 @@ impl<'a> DisplayHandle<'a> {
         self
     }
 
+    /// Sets a custom color ramp for geometry and volume rendering while retaining the scalar range.
     pub fn custom_colormap(self, colormap: ColorMap) -> Self {
         self.node.style.colormap = colormap.clone();
         self.node.style.volume_tf.color_map = colormap;
         self
     }
 
+    /// Maps a named point array through the colormap. Multi-component tuples use their magnitude.
     pub fn color_by_point(self, array: impl Into<String>) -> Self {
         self.node.style.color_by = ColorBy::PointScalar {
             array: array.into(),
@@ -426,6 +478,7 @@ impl<'a> DisplayHandle<'a> {
         self
     }
 
+    /// Maps one zero-based component of a point array, such as component `2` of XYZ velocity.
     pub fn color_by_point_component(self, array: impl Into<String>, component: usize) -> Self {
         self.node.style.color_by = ColorBy::PointScalar {
             array: array.into(),
@@ -435,6 +488,7 @@ impl<'a> DisplayHandle<'a> {
         self
     }
 
+    /// Maps a named cell array. Each cell has one tuple, and vectors use their magnitude.
     pub fn color_by_cell(self, array: impl Into<String>) -> Self {
         self.node.style.color_by = ColorBy::CellScalar {
             array: array.into(),
@@ -454,12 +508,16 @@ impl<'a> DisplayHandle<'a> {
         self
     }
 
+    /// Sets a constant RGBA color in the nominal `0.0..=1.0` range, replacing scalar coloring.
     pub fn solid_color(self, rgba: [f32; 4]) -> Self {
         self.node.style.color_by = ColorBy::Solid(rgba);
         self.node.auto_styled = true;
         self
     }
 
+    /// Sets fixed color bounds for the colormap and volume transfer function. This disables
+    /// [`Self::auto_range`]. Use the same bounds on several nodes or time steps when colors
+    /// must be directly comparable.
     pub fn scalar_range(self, min: f64, max: f64) -> Self {
         self.node.style.auto_range = false;
         self.node.style.scalar_range = (min, max);
@@ -467,41 +525,51 @@ impl<'a> DisplayHandle<'a> {
         self
     }
 
+    /// Controls whether the displayed scalar range follows the data. Disable it to retain
+    /// fixed bounds, such as those supplied by [`Self::scalar_range`].
     pub fn auto_range(self, enabled: bool) -> Self {
         self.node.style.auto_range = enabled;
         self
     }
 
+    /// Sets overall actor opacity, clamped to `0.0..=1.0`.
     pub fn opacity(self, opacity: f32) -> Self {
         self.node.style.opacity = opacity.clamp(0.0, 1.0);
         self
     }
 
+    /// Sets the screen-space point size, with a minimum of one pixel.
     pub fn point_size(self, size: f32) -> Self {
         self.node.style.point_size = size.max(1.0);
         self
     }
 
+    /// Sets the screen-space line width, with a minimum of half a pixel.
     pub fn line_width(self, width: f32) -> Self {
         self.node.style.line_width = width.max(0.5);
         self
     }
 
+    /// Sets the RGBA color of the edge overlay for `SurfaceWithEdges`.
     pub fn edge_color(self, rgba: [f32; 4]) -> Self {
         self.node.style.edge_color = rgba;
         self
     }
 
+    /// Sets the edge-overlay thickness, with a minimum of a quarter pixel.
     pub fn edge_width(self, width: f32) -> Self {
         self.node.style.edge_width = width.max(0.25);
         self
     }
 
+    /// Replaces the volume-specific color and opacity transfer function.
     pub fn volume_tf(self, tf: TransferFunction) -> Self {
         self.node.style.volume_tf = tf;
         self
     }
 
+    /// Sets the raymarch step scale with a minimum of `0.05`. Smaller steps sample more
+    /// frequently, which can resolve finer structure at greater rendering cost.
     pub fn volume_step_size(self, step: f32) -> Self {
         self.node.style.volume_step_size = step.max(0.05);
         self
@@ -559,6 +627,11 @@ pub enum ProjectPathBase {
 }
 
 /// Serializable snapshot of a [`ParaViz`] pipeline, styles, and camera.
+///
+/// The generic dataset type `D` allows owned [`DataSet`] values or shared
+/// [`Arc<DataSet>`] values. References between serialized nodes use IDs stored
+/// in this snapshot. Loading reconstructs links using IDs in the new session.
+/// The renderer and GPU buffers are created independently of the snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipelineState<D = DataSet, C = SourceConfig> {
     pub nodes: Vec<SerializedNode<D, C>>,
@@ -583,6 +656,11 @@ impl<D, C> PipelineState<D, C> {
     }
 }
 
+/// One serialized node, including its creation recipe or static output.
+///
+/// `parent` records a single input. For built-in multi-input filters, `inputs`
+/// is the ordered list required to rebuild the connections. A node without a
+/// serializable recipe stores its captured output in `custom_dataset`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(bound(deserialize = "D: Deserialize<'de>, C: Deserialize<'de>"))]
 pub struct SerializedNode<D = DataSet, C = SourceConfig> {
@@ -602,16 +680,31 @@ pub struct SerializedNode<D = DataSet, C = SourceConfig> {
     pub style: ActorStyle,
 }
 
-/// High-level ParaView session managing a demand-driven pipeline, visual actors,
-/// camera, time steps, I/O, and lazy WebGPU headless rendering.
+/// A scientific visualization session containing a pipeline and its presentation.
+///
+/// Register inputs and filters to build the graph, then evaluate the outputs you
+/// need. Each node has a session-local [`NodeId`] and a display style. Rust
+/// session nodes start visible. Hide intermediate nodes to render only the
+/// outputs you want, while continuing to use those nodes as filter inputs.
+///
+/// [`Self::new`] supports CPU-only data work without a GPU. Rendering through
+/// [`Self::render_png`] or [`Self::render_rgba`] creates a headless renderer
+/// when needed. [`Self::headless`] makes adapter discovery an explicit setup step.
 pub struct ParaViz {
     graph: PipelineGraph,
     nodes: Vec<SessionNode>,
+    /// Camera used for rendering and pixel-coordinate picking.
     pub camera: Camera,
+    /// Scene-wide appearance and overlay settings.
     pub settings: SceneSettings,
+    /// Optional world-space guides included when a scene is built.
     pub widgets: Vec<ViewportWidget>,
+    /// Optional world-space point to highlight in the rendered scene.
     pub selection_highlight: Option<[f32; 3]>,
+    /// Current requested simulation time. Use [`Self::set_time`] to change it
+    /// and clear previously evaluated session outputs.
     pub time: f64,
+    /// Probe selection saved with the session. Use [`Self::prepare_temporal_probe`] to run it.
     pub temporal_probe: Option<(NodeId, TemporalProbeRequest)>,
     renderer: Option<WebGpuRenderer>,
 }
@@ -646,6 +739,11 @@ impl ParaViz {
     }
 
     /// Adds a custom [`Source`] node to the pipeline.
+    ///
+    /// Registration requests lightweight metadata. The first call to [`Self::evaluate`]
+    /// for this node runs the source. When saving a session, an evaluated custom source
+    /// can be captured as a static dataset. Use [`Self::add_source_cfg`] to save a built-in
+    /// source as a live recipe with its parameters.
     pub fn add_source(&mut self, label: impl Into<String>, source: impl Source + 'static) -> NodeId {
         let name = label.into();
         let info = source.request_information();
@@ -667,6 +765,9 @@ impl ParaViz {
     }
 
     /// Adds a configurable [`SourceConfig`] node to the pipeline.
+    ///
+    /// Returns the new node ID. File readers can inspect metadata during registration.
+    /// The output arrays are materialized on demand when the node is evaluated.
     pub fn add_source_cfg(
         &mut self,
         label: impl Into<String>,
@@ -704,6 +805,9 @@ impl ParaViz {
     }
 
     /// Adds an immutable shared dataset without copying its arrays.
+    ///
+    /// Use this when an application already stores a dataset in an `Arc`. The node
+    /// keeps a reference to it and supplies the same dataset at any requested time.
     pub fn add_shared_dataset(
         &mut self,
         label: impl Into<String>,
@@ -806,6 +910,11 @@ impl ParaViz {
     }
 
     /// Adds a custom [`Filter`] node connected to `input`.
+    ///
+    /// The input must be an existing node from this session. Registration creates
+    /// the connection immediately. The filter runs later when its output is requested.
+    /// Use [`Self::add_filter_cfg`] for a built-in filter that should remain editable
+    /// when loaded from saved state.
     pub fn add_filter(
         &mut self,
         label: impl Into<String>,
@@ -831,6 +940,9 @@ impl ParaViz {
     }
 
     /// Adds a configurable [`FilterConfig`] node connected to `input`.
+    ///
+    /// The resulting node has its own style and can itself become a filter input.
+    /// Array and geometry errors are usually reported when the pipeline is evaluated.
     pub fn add_filter_cfg(
         &mut self,
         label: impl Into<String>,
@@ -865,6 +977,9 @@ impl ParaViz {
     }
 
     /// Updates an existing configurable source node and invalidates downstream caches.
+    ///
+    /// Preserves the node ID, label and downstream connections. Source metadata such as
+    /// time steps is refreshed, and affected outputs are recomputed on demand.
     pub fn update_source_cfg(
         &mut self,
         id: NodeId,
@@ -902,6 +1017,9 @@ impl ParaViz {
     }
 
     /// Updates an existing configurable filter node and invalidates downstream caches.
+    ///
+    /// Keeps the existing input and node ID. Use [`Self::prepare_filter_evaluation`] to
+    /// try an edit in a separate graph before changing the live pipeline.
     pub fn update_filter_cfg(
         &mut self,
         id: NodeId,
@@ -933,6 +1051,9 @@ impl ParaViz {
     }
 
     /// Removes `id` and any downstream dependent nodes.
+    ///
+    /// Returns every removed ID, including any multi-input filter that depended on an
+    /// affected node. Other upstream inputs are retained.
     pub fn remove_node(&mut self, id: NodeId) -> Vec<NodeId> {
         let removed = self.graph.remove_node(id);
         self.nodes.retain(|n| !removed.contains(&n.id));
@@ -943,6 +1064,11 @@ impl ParaViz {
     }
 
     /// Makes `id` visible and returns a fluent [`DisplayHandle`] to configure its style.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is absent from the session. Use [`Self::display`] for a fallible
+    /// lookup, and call [`DisplayHandle::visible`] explicitly when needed.
     pub fn show(&mut self, id: NodeId) -> DisplayHandle<'_> {
         self.display(id)
             .expect("NodeId not found in ParaViz::show")
@@ -962,6 +1088,10 @@ impl ParaViz {
     }
 
     /// Sets the active simulation time step.
+    ///
+    /// `time` uses the units supplied by the data. Use [`Self::all_time_steps`] to choose
+    /// an advertised time. This call clears session outputs on a time change. Readers
+    /// and temporal filters decide how a subsequent evaluation handles the request.
     pub fn set_time(&mut self, time: f64) {
         if (self.time - time).abs() > 1e-12 {
             self.time = time;
@@ -1011,6 +1141,11 @@ impl ParaViz {
     }
 
     /// Evaluates a single node on demand at the current `time`.
+    ///
+    /// Upstream dependencies are evaluated as needed, including those hidden from the
+    /// scene. The graph reuses valid cached results for the same time. The returned
+    /// `Arc` owns a shared reference, so you can keep it while editing the pipeline or
+    /// selecting a different frame. No GPU is required.
     pub fn evaluate(&mut self, id: NodeId) -> Result<Arc<DataSet>, SessionError> {
         let ds = self.graph.update(id, self.time)?;
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
@@ -1044,6 +1179,9 @@ impl ParaViz {
     }
 
     /// Evaluates all visible nodes in the pipeline.
+    ///
+    /// This is useful to prepare a scene or surface errors before drawing. The graph
+    /// may still run a hidden input if a visible node depends on it.
     pub fn update_visible(&mut self) -> Result<(), SessionError> {
         let visible_ids: Vec<NodeId> = self
             .nodes
@@ -1067,6 +1205,10 @@ impl ParaViz {
     }
 
     /// Builds a [`RenderScene`] from all evaluated visible nodes.
+    ///
+    /// Updates the pipeline first, then copies the camera and style settings and
+    /// shares each actor's dataset. Pass the scene to a custom renderer, or use
+    /// [`Self::render_rgba`] to draw it with the session's headless renderer.
     pub fn build_scene(&mut self) -> Result<RenderScene, SessionError> {
         self.update_visible()?;
         let mut settings = self.settings.clone();
@@ -1150,6 +1292,10 @@ impl ParaViz {
     }
 
     /// Renders the current scene headlessly with WebGPU into an `Rgba8Unorm` byte buffer.
+    ///
+    /// The buffer contains `width * height * 4` bytes of tightly packed RGBA rows,
+    /// starting at the top. Visible nodes are evaluated first. The call can fail
+    /// when a pipeline node fails or a compatible graphics adapter is unavailable.
     pub fn render_rgba(&mut self, width: u32, height: u32) -> Result<Vec<u8>, SessionError> {
         let scene = self.build_scene()?;
         let renderer = self.ensure_renderer()?;
@@ -1157,6 +1303,10 @@ impl ParaViz {
     }
 
     /// Renders the current scene headlessly with WebGPU and writes a PNG file to `path`.
+    ///
+    /// Uses the current camera and scene settings at the requested pixel dimensions.
+    /// Call [`Self::reset_camera`] or set an explicit camera if you need to frame newly
+    /// loaded data. The destination directory must already exist.
     pub fn render_png(
         &mut self,
         path: impl AsRef<Path>,
@@ -1261,6 +1411,10 @@ impl ParaViz {
     }
 
     /// Exports the evaluated dataset of `id` to disk using `paraviz-io`.
+    ///
+    /// Uses the filename extension to select the writer. The node can be hidden.
+    /// Export operates on the scientific data at the current time, with the arrays
+    /// supported by that file format. Use [`Self::render_png`] for the visible scene.
     pub fn export_dataset(
         &mut self,
         id: NodeId,
@@ -1498,6 +1652,11 @@ impl ParaViz {
     }
 
     /// Serializes the configurable pipeline nodes, custom in-memory datasets, styles, camera, and settings to JSON.
+    ///
+    /// Built-in recipes and their links are preserved. File inputs keep their paths.
+    /// Custom algorithms without a serializable recipe require a cached result and
+    /// are restored as static data. Use [`Self::add_dataset`] to register an existing
+    /// dataset for serialization even before its first evaluation.
     pub fn save_state_json(&self) -> Result<String, SessionError> {
         Ok(serde_json::to_string_pretty(
             &self.shared_state_snapshot()?,
@@ -1510,6 +1669,9 @@ impl ParaViz {
     }
 
     /// Captures a project snapshot backed by existing immutable dataset allocations.
+    ///
+    /// Use this to maintain history without duplicating mesh or volume buffers.
+    /// Restore it with [`Self::from_shared_state_snapshot`].
     pub fn shared_state_snapshot(&self) -> Result<PipelineState<Arc<DataSet>>, SessionError> {
         self.capture_state(Arc::clone)
     }

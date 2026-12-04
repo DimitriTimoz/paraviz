@@ -127,6 +127,10 @@ impl Filter for ResampleToImageFilter {
 }
 
 /// Samples the first input at the points of the second input.
+///
+/// Provide inputs in the order `[source_data, destination_mesh]`. The source
+/// supplies the values and the destination supplies the output geometry.
+/// Sample validity is available as `vtkValidPointMask` in the output point data.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ResampleWithDatasetFilter;
 

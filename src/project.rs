@@ -24,6 +24,12 @@ pub enum ProjectSaveMode {
 
 impl ParaViz {
     /// Writes a native project atomically so an unsuccessful save leaves any existing file intact.
+    ///
+    /// [`ProjectSaveMode::Referenced`] keeps source paths. Move the project
+    /// together with any datasets stored beneath its directory to preserve
+    /// relative links. [`ProjectSaveMode::Embedded`] reads every advertised
+    /// time step of file sources, which can increase save time and disk usage.
+    /// Choose this mode when reopening on a machine without the source files.
     pub fn save_project(
         &self,
         path: impl AsRef<Path>,

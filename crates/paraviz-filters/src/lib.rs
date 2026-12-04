@@ -6,6 +6,28 @@
 //! expression calculator, Laplacian/Taubin smoothing, affine transforms, probing,
 //! feature edges, connectivity, shrinking, cell centers, reflection, normals generation,
 //! elevation scalars, dataset appending, and histograms.
+//!
+//! # Pick the operation that matches your output
+//!
+//! | Goal | Filter |
+//! | --- | --- |
+//! | Find the surface where a field reaches a value | [`ContourFilter`] |
+//! | Sample an arbitrary plane through a mesh or volume | [`SliceFilter`] |
+//! | Keep one side of a geometric boundary and cut intersected cells | [`ClipFilter`] |
+//! | Extract existing cells based on a field range | [`ThresholdFilter`] |
+//! | Compute a new point or cell array from an expression | [`CalculatorFilter`] |
+//! | Convert between values associated with points and cells | [`CellDataToPointDataFilter`] or [`PointDataToCellDataFilter`] |
+//! | Sample a field along a line or onto a new grid | [`ProbeOverLineFilter`] or [`ResampleToImageFilter`] |
+//! | Sample fields at the points of another dataset | [`ResampleWithDatasetFilter`] |
+//! | Integrate a vector field from seed points | [`StreamTracerFilter`] |
+//! | Make a polygonal boundary from a volume mesh | [`ExtractSurface`] |
+//! | Integrate values weighted by geometric measure | [`IntegrateVariablesFilter`] |
+//!
+//! Use [`paraviz_core::Filter::apply`] for a one-off transformation or register
+//! the algorithm with [`paraviz_core::PipelineGraph`] when the inputs and results
+//! should be evaluated on demand. Check the filter's supported dataset variants
+//! and association. An array with the right name in cell data may require
+//! conversion before an algorithm that samples point data can use it.
 
 pub mod append;
 pub mod calculator;

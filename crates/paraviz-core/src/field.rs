@@ -6,12 +6,20 @@ use serde::{Deserialize, Serialize};
 /// Where an attribute array is attached on a dataset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AttributeAssociation {
+    /// One tuple per vertex or sample position.
     Point,
+    /// One tuple per element.
     Cell,
+    /// Dataset-level values independent of point and cell counts.
     Field,
 }
 
 /// Collection of named [`DataArray`]s with optional active scalar/vector/normal designations.
+///
+/// [`Self::add_array`] inserts or replaces data by name. Use [`Self::set_scalars`],
+/// [`Self::set_vectors`] or [`Self::set_normals`] to also designate the array
+/// that algorithms can use by default. Where a dataset stores this collection
+/// determines the association of its tuples.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FieldData {
     arrays: Vec<DataArray>,

@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 
-/// Unique handle to a node inside a [`PipelineGraph`].
+/// A handle to a node inside the [`PipelineGraph`] that assigned it.
+///
+/// Keep IDs returned by registration. Their numeric values have no meaning
+/// across independent graphs, and removing a node invalidates its handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u64);
 
@@ -36,12 +39,19 @@ pub enum PipelineError {
 /// Lightweight metadata propagated during the `RequestInformation` pass.
 #[derive(Debug, Clone, Default)]
 pub struct PipelineInfo {
+    /// Available simulation times in the source's native time units.
     pub time_steps: Vec<f64>,
+    /// Reference time associated with this metadata.
     pub current_time: f64,
+    /// Optional world-space bounds known before executing the source.
     pub bounds: Option<BoundingBox>,
 }
 
-/// A producer algorithm with zero inputs (readers and procedural sources).
+/// A producer algorithm with zero inputs, such as a file reader or generator.
+///
+/// Implement [`Self::request_information`] for inexpensive metadata and
+/// [`Self::execute`] for the actual data. A static source can ignore time;
+/// a temporal source defines how it maps requested time values to frames.
 pub trait Source: Send + Sync {
     /// Human-readable algorithm name.
     fn name(&self) -> &str;
@@ -60,7 +70,13 @@ pub trait Source: Send + Sync {
     }
 }
 
-/// A transformation algorithm taking one dataset and producing a transformed dataset.
+/// A transformation algorithm taking one dataset and producing a new output.
+///
+/// Implement [`Self::apply`] for a single already evaluated input. The caller
+/// retains ownership of its input, which can feed several independent filters.
+/// Override [`Self::apply_cancellable`] for cancellation within a long-running
+/// operation, or [`Self::apply_arc`] when shared input identity enables reusable
+/// acceleration structures.
 pub trait Filter: Send + Sync {
     /// Human-readable algorithm name.
     fn name(&self) -> &str;
@@ -145,7 +161,39 @@ struct PipelineNodeEntry {
     cached_time: Option<f64>,
 }
 
-/// Demand-driven DAG executive with dirty propagation and output caching.
+/// A demand-driven directed acyclic graph of sources and filters.
+///
+/// Registration defines connections. [`Self::update`] executes a target node and
+/// only the dependencies that need work. Each node caches its latest output
+/// and time. Replacing an algorithm marks the node and its downstream dependents
+/// dirty. Hold on to the returned `Arc<DataSet>` if you need an older result.
+///
+/// Input IDs must refer to existing nodes in this graph. For algorithms with
+/// several inputs, registration order in the input list becomes argument order
+/// in [`MultiInputFilter::apply_multi`].
+///
+/// ```
+/// use paraviz_core::{DataSet, ImageData, PipelineError, PipelineGraph, Source};
+///
+/// struct Grid;
+/// impl Source for Grid {
+///     fn name(&self) -> &str {
+///         "grid"
+///     }
+///
+///     fn execute(&self, _time: f64) -> Result<DataSet, PipelineError> {
+///         Ok(DataSet::ImageData(ImageData::new([2, 2, 2], [0.0; 3], [1.0; 3])))
+///     }
+/// }
+///
+/// let mut graph = PipelineGraph::new();
+/// let id = graph.add_source("grid", Box::new(Grid));
+/// let output = graph.update(id, 0.0)?;
+/// assert_eq!(output.num_points(), 8);
+/// let cached = graph.update(id, 0.0)?;
+/// assert!(std::sync::Arc::ptr_eq(&output, &cached));
+/// # Ok::<(), PipelineError>(())
+/// ```
 #[derive(Default)]
 pub struct PipelineGraph {
     next_id: u64,

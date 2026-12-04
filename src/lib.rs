@@ -31,14 +31,48 @@
 //! - [`session`] (`ParaViz`): Ergonomic high-level Rust API for building pipelines, styling
 //!   actors, saving/loading state, generating Rust traces, and headless PNG/RGBA rendering.
 //!
-//! # Quick Start
+//! # Choose an entry point
+//!
+//! - Use [`ParaViz`] for a full session with named nodes, simulation time, display styles,
+//!   scene export and persistence. Start with [`prelude`] for the common imports.
+//! - Use [`core::PipelineGraph`] when embedding a pipeline without a camera or renderer.
+//!   To run one algorithm against a dataset you already own, call [`core::Filter::apply`].
+//! - Use [`io::read_dataset`] and [`io::write_dataset`] to read or convert a dataset in
+//!   one operation. Use [`ParaViz::open`] for a file that should remain a live pipeline input.
+//! - Use [`render::RenderScene`] and [`render::WebGpuRenderer`] when your application
+//!   manages dataset lifetimes and the render target itself.
+//!
+//! # How a session works
+//!
+//! A source produces a [`core::DataSet`]. A filter consumes the output of one or more
+//! existing nodes. Registration returns a session-local [`core::NodeId`], which you
+//! pass to later operations. [`ParaViz::evaluate`] computes just the requested node
+//! and its dependencies at the current simulation time and returns shared data.
+//! Rendering evaluates all visible nodes. A hidden node can still supply data to
+//! any downstream filter.
+//!
+//! A dataset contains geometry and attributes. An attribute has one tuple per point
+//! or per cell, depending on its association. A three-component velocity field can
+//! be shown by magnitude or by a selected component. Changing an actor's colormap
+//! edits its display style and leaves the attribute values intact.
+//!
+//! # Quick start
+//!
+//! This example hides the source so the image contains only the contour. It uses
+//! serializable configurations so the pipeline can also be saved and reopened.
+//!
 //! ```no_run
 //! use paraviz::prelude::*;
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut pv = ParaViz::new();
-//!     let wav = pv.add_source("Wavelet", WaveletSource::default());
-//!     let iso = pv.add_filter("Contour", wav, ContourFilter::new("RTData", vec![120.0, 180.0]))?;
+//!     let wav = pv.add_source_cfg("Wavelet", SourceConfig::Wavelet(WaveletSource::default()))?;
+//!     let iso = pv.add_filter_cfg(
+//!         "Contour",
+//!         wav,
+//!         FilterConfig::Contour(ContourFilter::new("RTData", vec![120.0, 180.0])),
+//!     )?;
+//!     pv.hide(wav);
 //!     pv.show(iso)
 //!         .representation(Representation::SurfaceWithEdges)
 //!         .colormap(ColorMapPreset::Viridis)
@@ -48,6 +82,31 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! # Inspect data without rendering
+//!
+//! This example runs on the CPU and needs neither files nor a WebGPU adapter.
+//!
+//! ```
+//! use paraviz::prelude::*;
+//!
+//! let mut session = ParaViz::new();
+//! let node = session.add_source("Wave", WaveletSource::default());
+//! let data = session.evaluate(node)?;
+//! let scalars = data.point_data().and_then(|fields| fields.get("RTData")).unwrap();
+//! assert_eq!(scalars.num_tuples(), data.num_points());
+//! let (min, max) = scalars.range(None);
+//! assert!(min < max);
+//! # Ok::<(), paraviz::SessionError>(())
+//! ```
+//!
+//! # Save a pipeline
+//!
+//! [`ParaViz::save_state_json`] captures configured algorithms, the scene and in-memory
+//! inputs. File-backed sources keep path references. On native targets,
+//! `ParaViz::save_project` can also embed the inputs for offline use. Use
+//! [`ParaViz::export_dataset`] to write scientific data independently of the session,
+//! or [`ParaViz::render_png`] to save a view for presentation.
 
 pub use paraviz_core as core;
 pub use paraviz_filters as filters;
@@ -71,7 +130,10 @@ pub use session::{
     SourceConfig,
 };
 
-/// Convenient prelude re-exporting common types for ParaViz Rust scripts and applications.
+/// Common imports for building, inspecting, styling and exporting a pipeline.
+///
+/// Import submodules directly when you need format-specific I/O, explicit array
+/// storage types or low-level renderer controls.
 pub mod prelude {
     pub use crate::core::{
         AttributeAssociation, BoundingBox, CellType, ColorMap, ColorMapPreset, DataArray, DataSet,

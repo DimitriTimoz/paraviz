@@ -9,6 +9,10 @@ paraviz = { path = "." } # or version/git dependency
 
 Everything common is re-exported under `paraviz::prelude::*`.
 
+The in-code Rust API reference includes examples for session setup, pipeline evaluation,
+dataset layout and styling. In a checkout, generate the library reference with
+`cargo doc -p paraviz --lib --open`.
+
 **String arguments are generic**: any API taking a name/label/title accepts `impl Into<String>` or `impl AsRef<str>`, so `&str`, `String` and `&String` all work without manual conversion (`add_source_cfg(label, ..)`, `ContourFilter::new(field, ..)`, `FieldData::get(name)`, `DatasetReader::from_name(name)`, `ParaViz::load_state_json(json)`, `write_html_viewer(.., title, ..)`, etc.). Paths take `impl AsRef<Path>`.
 
 ---

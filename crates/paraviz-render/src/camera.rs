@@ -17,15 +17,32 @@ pub enum CameraPreset {
 }
 
 /// 3D camera supporting perspective and orthographic projections, orbit, pan, zoom/dolly, and bounds fitting.
+///
+/// The camera looks from `position` toward `target`. The `up` vector defines
+/// the image's vertical direction and should be nonzero and nonparallel to
+/// the viewing direction. Use [`Self::fit_bounds`] to frame newly loaded data
+/// and [`Self::apply_preset`] for an axis-aligned or isometric view.
+///
+/// Perspective views use a vertical field of view. In orthographic mode,
+/// `ortho_scale` is half of the vertical span in world units. Use orthographic
+/// projection when comparing sections or images at the same scale.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Camera {
+    /// Camera location in world coordinates.
     pub position: Vec3,
+    /// World-space point the camera looks at.
     pub target: Vec3,
+    /// Approximate world-space direction that should appear upward.
     pub up: Vec3,
+    /// Vertical field of view in degrees in perspective mode.
     pub fov_y_deg: f32,
+    /// Distance to the near clipping plane.
     pub near: f32,
+    /// Distance to the far clipping plane.
     pub far: f32,
+    /// Enables parallel projection instead of perspective.
     pub orthographic: bool,
+    /// Half the vertical span of an orthographic view, in world units.
     pub ortho_scale: f32,
 }
 

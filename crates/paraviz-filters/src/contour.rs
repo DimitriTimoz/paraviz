@@ -16,11 +16,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const CELL_TILE: usize = 1024;
 
 /// Extracts isosurfaces (contour surfaces) at one or more scalar iso-values.
+///
+/// The result is a polygonal representation of the level sets of the selected
+/// point field. Vertices can lie between input vertices, where the field crosses
+/// an iso-value. For a geometric cut independent of a field, use
+/// [`crate::SliceFilter`]. For selecting whole cells by value, use
+/// [`crate::ThresholdFilter`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContourFilter {
+    /// Point-data array to contour. An empty name uses the active point scalars.
     pub field_name: String,
+    /// Scalar values, in the field's units, at which to extract contours.
     pub iso_values: Vec<f64>,
+    /// Computes point normals on the output for shading.
     pub compute_normals: bool,
+    /// Reuses matching intersection vertices across neighboring cells.
     pub merge_vertices: bool,
 }
 
@@ -36,6 +46,7 @@ impl Default for ContourFilter {
 }
 
 impl ContourFilter {
+    /// Selects a field and contour values, with normal computation and vertex merging enabled.
     pub fn new(field_name: impl Into<String>, iso_values: Vec<f64>) -> Self {
         Self {
             field_name: field_name.into(),

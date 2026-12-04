@@ -14,11 +14,18 @@ use serde::{Deserialize, Serialize};
 /// compacting unused points and remapping both `point_data` and `cell_data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThresholdFilter {
+    /// Array used to evaluate the threshold. An empty name uses the active scalars.
     pub field_name: String,
+    /// Read one tuple per cell, or test the tuples of its incident points.
     pub association: AttributeAssociation,
+    /// Inclusive lower bound in the field's units.
     pub min: f64,
+    /// Inclusive upper bound in the field's units.
     pub max: f64,
+    /// Reverses the cell selection.
     pub invert: bool,
+    /// With point data, requires every incident point to pass. When false,
+    /// one passing point is sufficient.
     pub all_scalars: bool,
 }
 

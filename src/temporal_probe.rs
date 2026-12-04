@@ -9,8 +9,11 @@ use std::fmt::Write as _;
 /// A fixed probe position and point-data component. Components are zero-based.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TemporalProbeRequest {
+    /// A fixed location in the world coordinates of the evaluated output.
     pub position: [f32; 3],
+    /// Exact point-data array name.
     pub field: String,
+    /// Zero-based index of the scalar or vector component to sample.
     pub component: usize,
 }
 
@@ -38,6 +41,11 @@ pub struct TemporalProbeResult {
 
 impl TemporalProbe {
     /// Evaluates every time step without changing the parent session's time or caches.
+    ///
+    /// Create a probe with [`crate::ParaViz::prepare_temporal_probe`]. If the
+    /// point lies outside the mesh or the requested component is unavailable,
+    /// that time stays in the result with a `None` value. An error evaluating
+    /// the pipeline is returned with the time at which it occurred.
     pub fn run(mut self) -> Result<TemporalProbeResult, SessionError> {
         let mut samples = Vec::with_capacity(self.times.len());
         for time in self.times {

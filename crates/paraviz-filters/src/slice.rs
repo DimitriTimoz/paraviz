@@ -12,16 +12,23 @@ use paraviz_core::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-/// Cuts any dataset with an arbitrary plane `(origin, normal)`.
+/// Intersects a dataset with one or more parallel planes.
 ///
-/// When `crinkle == false`, interpolates all `point_data` arrays smoothly onto the cut surface.
-/// When `crinkle == true`, extracts the faces of whole cells intersecting the plane.
+/// For volumetric inputs a smooth cut yields a polygonal cross-section with
+/// interpolated point attributes. Slicing polygonal surfaces yields line
+/// segments. A crinkle cut keeps faces of whole intersected cells instead.
+/// Use [`crate::ClipFilter`] to retain the geometry on one side of a boundary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SliceFilter {
+    /// Point on the base plane in world coordinates.
     pub origin: [f32; 3],
+    /// Plane normal. It is normalized before evaluating offsets.
     pub normal: [f32; 3],
+    /// Extract faces of intersected cells instead of interpolating the section.
     pub crinkle: bool,
-    /// Signed distances along the unit normal for the output cuts.
+    /// Signed world-space distances along the unit normal for the output cuts.
+    /// The default `[0.0]` slices through the base plane. An empty list yields
+    /// empty output.
     #[serde(default = "default_offsets")]
     pub offsets: Vec<f32>,
 }

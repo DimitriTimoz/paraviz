@@ -223,10 +223,39 @@ fn structured_cell_point_lists(dims: [usize; 3]) -> Vec<Vec<usize>> {
 
 /// Samples a volumetric dataset along a line segment `[point1, point2]` into a
 /// [`PolyData`] polyline with `arc_length`, `vtkValidPointMask`, and all interpolated arrays.
+///
+/// The polyline includes both endpoints. `arc_length` gives the distance from
+/// the first endpoint in world units. Use `vtkValidPointMask` to omit locations
+/// where the input could not be sampled. A mask value of zero marks an invalid sample.
+///
+/// ```
+/// use paraviz_core::{DataArray, DataSet, Filter, ImageData};
+/// use paraviz_filters::ProbeOverLineFilter;
+///
+/// let mut image = ImageData::new([2, 2, 2], [0.0; 3], [1.0; 3]);
+/// image.point_data.add_array(DataArray::scalars_f32(
+///     "pressure", vec![10.0, 20.0, 10.0, 20.0, 10.0, 20.0, 10.0, 20.0],
+/// ));
+/// let probe = ProbeOverLineFilter {
+///     point1: [0.0, 0.5, 0.5],
+///     point2: [1.0, 0.5, 0.5],
+///     resolution: 2,
+/// };
+/// let output = probe.apply(&DataSet::ImageData(image))?;
+/// let fields = output.point_data().unwrap();
+/// assert_eq!(output.num_points(), 3);
+/// assert_eq!(fields.get("pressure").unwrap().get_scalar(1), 15.0);
+/// assert_eq!(fields.get("vtkValidPointMask").unwrap().get_scalar(1), 1.0);
+/// # Ok::<(), paraviz_core::PipelineError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeOverLineFilter {
+    /// Starting point in world coordinates.
     pub point1: [f32; 3],
+    /// Ending point in world coordinates.
     pub point2: [f32; 3],
+    /// Number of intervals along the segment. Uses at least one interval.
+    /// The output has `resolution.max(1) + 1` points.
     pub resolution: usize,
 }
 

@@ -236,11 +236,28 @@ impl ArrayData {
 }
 
 /// Named, multi-component scientific data array (scalars, vectors, tensors, normals, etc.).
+///
+/// Values are stored in tuple order. With three components the buffer is
+/// `[x0, y0, z0, x1, y1, z1, ...]`. The owning dataset determines association
+/// by placing the array in point data, cell data or dataset-level field data.
+/// Geometry-associated arrays should have one tuple per point or per cell.
+///
+/// ```
+/// use paraviz_core::DataArray;
+///
+/// let velocity = DataArray::vectors_f32("velocity", vec![[3.0, 4.0, 0.0], [0.0, 0.0, -2.0]]);
+/// assert_eq!(velocity.num_tuples(), 2);
+/// assert_eq!(velocity.range(Some(2)), (-2.0, 0.0));
+/// assert_eq!(velocity.range(None), (2.0, 5.0));
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawDataArray")]
 pub struct DataArray {
+    /// Name used for array lookup, filter parameters and scalar coloring.
     pub name: String,
+    /// Number of scalar values per tuple. This must be greater than zero.
     pub num_components: usize,
+    /// Flat typed storage with a length divisible by `num_components`.
     pub data: ArrayData,
 }
 
@@ -276,6 +293,11 @@ impl TryFrom<RawDataArray> for DataArray {
 
 impl DataArray {
     /// Creates a new `DataArray` from raw [`ArrayData`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the component count is zero or the buffer contains a partial
+    /// tuple. Choose a typed scalar or vector constructor when applicable.
     pub fn new(name: impl Into<String>, num_components: usize, data: ArrayData) -> Self {
         assert!(num_components >= 1, "num_components must be >= 1");
         assert_eq!(
@@ -385,7 +407,12 @@ impl DataArray {
         }
     }
 
-    /// Computes `(min, max)` range for component `component` (or magnitude when `component == None`).
+    /// Computes the finite minimum and maximum of a scalar, component or magnitude.
+    ///
+    /// Components are zero-based. For multi-component data, `None` and out-of-range
+    /// indices use the tuple magnitude. Single-component arrays retain their sign.
+    /// Empty arrays return `(0.0, 1.0)`. Non-finite values are skipped, and an array
+    /// with tuples but no finite values returns `(f64::INFINITY, f64::NEG_INFINITY)`.
     pub fn range(&self, component: Option<usize>) -> (f64, f64) {
         let n = self.num_tuples();
         if n == 0 {

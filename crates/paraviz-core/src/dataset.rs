@@ -541,6 +541,11 @@ impl<'a> IntoIterator for &'a CellList {
 }
 
 /// Polygonal mesh dataset (equivalent to `vtkPolyData`).
+///
+/// Every connectivity entry is a zero-based index into [`Self::points`].
+/// Keep one point-data tuple per point. Cell-data tuples follow the order
+/// of standalone vertices, polylines, polygons, then triangle strips.
+/// Within each category they follow connectivity order.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PolyData {
     pub points: Vec<[f32; 3]>,
@@ -823,11 +828,28 @@ fn ear_clip_polygon(points: &[[f32; 3]], poly: &[u32], out: &mut Vec<[u32; 3]>) 
 }
 
 /// Uniform 3D structured grid / voxel volume (equivalent to `vtkImageData`).
+///
+/// Coordinates and connectivity are implicit. The world position of logical
+/// point `[i, j, k]` is `origin + spacing * [i, j, k]` component by component.
+/// Point arrays are flattened X first, then Y, then Z. For example, `[3, 2, 1]`
+/// describes six points in one XY plane.
+///
+/// ```
+/// use paraviz_core::{DataArray, ImageData};
+///
+/// let mut image = ImageData::new([2, 2, 1], [10.0, 20.0, 0.0], [0.5, 2.0, 1.0]);
+/// image.point_data.add_array(DataArray::scalars_f32("temperature", vec![18.0, 19.0, 21.0, 22.0]));
+/// let i = image.point_index(0, 1, 0);
+/// assert_eq!(image.point_coords(0, 1, 0), [10.0, 22.0, 0.0]);
+/// assert_eq!(image.point_data.get("temperature").unwrap().get_scalar(i), 21.0);
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageData {
     /// Number of points along `[nx, ny, nz]`.
     pub dimensions: [usize; 3],
+    /// World coordinates of logical point `[0, 0, 0]`.
     pub origin: [f64; 3],
+    /// World-space increment along each logical axis.
     pub spacing: [f64; 3],
     pub point_data: FieldData,
     pub cell_data: FieldData,
@@ -1016,6 +1038,10 @@ impl ImageData {
 }
 
 /// Non-uniform axis-aligned grid (equivalent to `vtkRectilinearGrid`).
+///
+/// The three coordinate vectors describe the grid using one coordinate per
+/// logical index on each axis. A point at `[i, j, k]` combines the three axis
+/// coordinates, and its point-data tuple follows X-fastest ordering.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RectilinearGrid {
     pub x_coords: Vec<f32>,
@@ -1075,6 +1101,10 @@ impl RectilinearGrid {
 }
 
 /// Curvilinear structured grid with explicit 3D point coordinates (equivalent to `vtkStructuredGrid`).
+///
+/// Supply one explicit point per logical grid position, in X-fastest order.
+/// Adjacent logical positions define cells, allowing a structured topology
+/// to follow curved or warped physical geometry.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StructuredGrid {
     pub dimensions: [usize; 3],
@@ -1114,6 +1144,12 @@ impl StructuredGrid {
 }
 
 /// Arbitrary topological mesh of mixed 0D/1D/2D/3D cells (equivalent to `vtkUnstructuredGrid`).
+///
+/// Use [`Self::push_cell`] to append a cell of a chosen type. Its vertex IDs
+/// index the shared point list and must be ordered as required by that type.
+/// Cell `i` occupies the half-open connectivity interval
+/// `offsets[i]..offsets[i + 1]`. Correct point indices and cell ordering are
+/// the caller's responsibility when constructing a grid directly.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnstructuredGrid {
     pub points: Vec<[f32; 3]>,
@@ -1168,6 +1204,10 @@ impl UnstructuredGrid {
 }
 
 /// Composite hierarchical dataset containing named child datasets (equivalent to `vtkMultiBlockDataSet`).
+///
+/// Each block has a name and can itself contain child blocks. Use this to retain
+/// distinct meshes, pieces or domains in one output. Counts sum across blocks
+/// and bounds encompass them. Attribute lookup belongs to each child dataset.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MultiBlockDataSet {
     pub blocks: Vec<(String, DataSet)>,
@@ -1204,6 +1244,21 @@ impl MultiBlockDataSet {
 }
 
 /// Unified scientific dataset enum (equivalent to `vtkDataObject` / `vtkDataSet`).
+///
+/// Choose the representation that matches how geometry is defined.
+///
+/// | Variant | Geometry |
+/// | --- | --- |
+/// | [`Self::PolyData`] | Points, lines, polygon surfaces and triangle strips |
+/// | [`Self::ImageData`] | Uniform axis-aligned samples with implicit points |
+/// | [`Self::RectilinearGrid`] | Axis-aligned samples with variable spacing |
+/// | [`Self::StructuredGrid`] | Regular logical topology with explicit, possibly curved coordinates |
+/// | [`Self::UnstructuredGrid`] | Arbitrary connectivity with a type for each cell |
+/// | [`Self::MultiBlock`] | Named collection of datasets, possibly nested |
+///
+/// Use [`Self::point_data`] for values attached to vertices, [`Self::cell_data`]
+/// for values attached to elements and [`Self::field_data`] for dataset-wide
+/// metadata. On a multiblock container, traverse its children to access arrays.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DataSet {
     PolyData(PolyData),
