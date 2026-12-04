@@ -56,10 +56,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### DisplayHandle Reference (`pv.show(node_id)`)
 
+Use `pv.display(node_id)?` to configure the style without changing visibility.
+
 - `.visible(bool)` — Toggle visibility (`pv.hide(node_id)` sets `visible = false`)
 - `.representation(Representation)` — `Surface`, `SurfaceWithEdges`, `Wireframe`, `Points`, `PointGaussian`, `Volume`, `Outline`
 - `.colormap(ColorMapPreset)` / `.custom_colormap(ColorMap)` — Updates both `style.colormap` and `style.volume_tf.color_map`
-- `.color_by_point(array)` / `.color_by_point_component(array, component)` / `.color_by_cell(array)` / `.solid_color([r, g, b, a])`
+- `.color_by_point(array)` / `.color_by_point_component(array, component)` / `.color_by_cell(array)` / `.color_by_cell_component(array, component)` / `.solid_color([r, g, b, a])`
 - `.scalar_range(min, max)` / `.auto_range(bool)` — Manual or auto-fitted scalar bounds (updates `volume_tf.scalar_range` too)
 - `.opacity(f32)` *(clamped `0.0..=1.0`)* / `.point_size(f32)` *(min `1.0`)* / `.line_width(f32)` *(min `0.5`)*
 - `.edge_color([r, g, b, a])` / `.edge_width(f32)` *(min `0.25`)*

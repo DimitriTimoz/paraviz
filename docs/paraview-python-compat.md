@@ -62,9 +62,14 @@ directly, and `UpdatePipeline()` / `Render()` evaluate and render through WebGPU
   `Visibility`), `ColorBy` (incl. `('POINTS','VEL','Magnitude')`), `GetColorTransferFunction`
   (`ApplyPreset`, `RGBPoints`, `RescaleTransferFunction`, `InvertTransferFunction`).
   Pipeline objects start hidden. Use `Show(proxy, view)` to display them.
+  Vector color ranges use the selected point or cell component. Set the component with
+  `ColorBy` or with the lookup table's `VectorMode` and `VectorComponent`.
+  The screenshot scalar bar uses the requested lookup table and representation.
 - **Views**: `GetRenderView`, `GetActiveView`, `GetViews`, `CreateView`, `Render`,
   `RenderAllViews`, `ResetCamera`, `SaveScreenshot`, `SaveAnimation` (GIF), `ViewSize`.
   Set `view.UseLight = 0` to render surfaces and volumes without lighting.
+  `SaveScreenshot` accepts `OverrideColorPalette="WhiteBackground"` or
+  `"BlackBackground"` to set the background for that capture.
 - **Pipeline management**: `GetSources`, `GetFilters`, `Delete`, `RenameSource`, `SaveData`,
   `proxy.UpdatePipeline()`, `proxy.GetDataInformation()` (point/cell arrays, ranges, bounds,
   counts), state save/restore via the underlying `paraviz.Session`.

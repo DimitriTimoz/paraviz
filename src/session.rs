@@ -444,6 +444,16 @@ impl<'a> DisplayHandle<'a> {
         self
     }
 
+    /// Colors a node by a single component of a cell array.
+    pub fn color_by_cell_component(self, array: impl Into<String>, component: usize) -> Self {
+        self.node.style.color_by = ColorBy::CellScalar {
+            array: array.into(),
+            component: Some(component),
+        };
+        self.node.auto_styled = true;
+        self
+    }
+
     pub fn solid_color(self, rgba: [f32; 4]) -> Self {
         self.node.style.color_by = ColorBy::Solid(rgba);
         self.node.auto_styled = true;
@@ -934,13 +944,14 @@ impl ParaViz {
 
     /// Makes `id` visible and returns a fluent [`DisplayHandle`] to configure its style.
     pub fn show(&mut self, id: NodeId) -> DisplayHandle<'_> {
-        let node = self
-            .nodes
-            .iter_mut()
-            .find(|n| n.id == id)
-            .expect("NodeId not found in ParaViz::show");
-        node.style.visible = true;
-        DisplayHandle { node }
+        self.display(id)
+            .expect("NodeId not found in ParaViz::show")
+            .visible(true)
+    }
+
+    /// Returns a handle to style a node without changing its visibility.
+    pub fn display(&mut self, id: NodeId) -> Result<DisplayHandle<'_>, SessionError> {
+        self.node_mut(id).map(|node| DisplayHandle { node })
     }
 
     /// Hides `id` in the 3D scene without removing it from the pipeline.

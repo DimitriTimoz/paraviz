@@ -151,6 +151,8 @@ Used when `ActorStyle::representation == Representation::Volume`. Uploaded to GP
 ### `ScalarBarConfig` Parameters
 
 Controls the interactive (draggable/resizable in GUI) and software-composited (headless PNG/GIF) scalar color bar.
+For headless captures, `actor_id` and `array_name` can select the visible representation
+and array used for the legend. These optional selectors apply to the current session.
 
 | Parameter | Type | Default | Range / Notes |
 | --- | --- | --- | --- |

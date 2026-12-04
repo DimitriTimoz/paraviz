@@ -1370,12 +1370,14 @@ def ResetCamera(view=None):
     _get_session().reset_camera()
 
 
-def SaveScreenshot(filename, view=None, ImageResolution=None, **_kw):
+def SaveScreenshot(filename, view=None, ImageResolution=None, **kw):
     sess = _get_session()
     _sync_view(view)
     sess.update_visible()
     w, h = _view_size(view, ImageResolution)
-    sess.render_png(str(filename), w, h)
+    palette = str(kw.get("OverrideColorPalette", "")).lower().replace(" ", "")
+    background = {"whitebackground": [1.0] * 3, "blackbackground": [0.0] * 3}.get(palette)
+    sess.render_png(str(filename), w, h, background=background)
 
 
 def SaveAnimation(filename, view=None, ImageResolution=None, **kw):
@@ -1595,6 +1597,7 @@ class DisplayProperties:
         arr = self.ColorArrayName
         if arr:
             sb = GetScalarBar(GetColorTransferFunction(_scalar_name(arr), self), view)
+            sb._actor_id = self._node_id
             sb.Visibility = 1 if visible else 0
         else:
             _get_session().set_scalar_bar(bool(visible))
@@ -1604,18 +1607,13 @@ class DisplayProperties:
         arr_info = self.ColorArrayName
         if not arr_info:
             return
-        name = _scalar_name(arr_info)
         if isinstance(custom_range, (list, tuple)) and len(custom_range) >= 2:
             _get_session().set_scalar_range(self._node_id, float(custom_range[0]), float(custom_range[1]))
             return
-        try:
-            info = _json.loads(_get_session().data_info_json(self._node_id))
-            for arr in info.get("point_arrays", []) + info.get("cell_arrays", []):
-                if arr["name"] == name:
-                    _get_session().set_scalar_range(self._node_id, arr["range"][0], arr["range"][1])
-                    break
-        except Exception:
-            pass
+        sess = _get_session()
+        bounds = sess.color_data_range(self._node_id)
+        if bounds is not None:
+            sess.set_scalar_range(self._node_id, *bounds)
 
     def RescaleTransferFunctionToDataRangeOverTime(self):
         self.RescaleTransferFunctionToDataRange()
@@ -1652,11 +1650,14 @@ def ColorBy(rep, value=None, separate=False):
         sess.set_solid_color(nid, [1.0, 1.0, 1.0, 1.0])
     else:
         arr = _scalar_name(value)
-        sess.set_color_by(nid, _assoc_of(value), arr, _component_of(value))
+        component = _component_of(value)
+        sess.set_color_by(nid, _assoc_of(value), arr, component)
         lut = _luts.get((arr, nid)) if separate else None
         if lut is None:
             lut = _luts.get((arr, None))
         if lut is not None:
+            if isinstance(value, (list, tuple)) and len(value) >= 3:
+                lut._set_component("Magnitude" if component is None else "Component", component)
             lut._apply_to_node(nid)
 
 
@@ -1674,6 +1675,8 @@ class ColorTransferFunction:
         self._preset = None
         self._rgb_points = None
         self._scalar_range = None
+        self._vector_mode = None
+        self._vector_component = 0
 
     def Set(self, **kwargs):
         """ParaView 6 `lut.Set(**kwargs)` batch property setter."""
@@ -1683,12 +1686,47 @@ class ColorTransferFunction:
 
     def _apply_to_node(self, nid):
         sess = _get_session()
+        self._apply_component(nid)
         if self._preset is not None:
             sess.set_colormap(nid, self._preset)
         if self._rgb_points is not None:
             sess.set_custom_colormap(nid, self._rgb_points)
         if self._scalar_range is not None:
             sess.set_scalar_range(nid, self._scalar_range[0], self._scalar_range[1])
+
+    def _apply_component(self, nid):
+        if self._vector_mode is None:
+            return
+        sess = _get_session()
+        cb = _json.loads(sess.style_json(nid)).get("color_by", {})
+        for key, assoc in (("PointScalar", "POINTS"), ("CellScalar", "CELLS")):
+            if cb.get(key, {}).get("array") == self._array:
+                component = self._vector_component if self._vector_mode == "Component" else None
+                sess.set_color_by(nid, assoc, self._array, component)
+                break
+
+    def _set_component(self, mode, component=None):
+        self._vector_mode = mode
+        if component is not None:
+            self._vector_component = component
+        for nid in self._targets():
+            self._apply_component(nid)
+
+    @property
+    def VectorMode(self):
+        return self._vector_mode or "Magnitude"
+
+    @VectorMode.setter
+    def VectorMode(self, value):
+        self._set_component(str(value).capitalize())
+
+    @property
+    def VectorComponent(self):
+        return self._vector_component
+
+    @VectorComponent.setter
+    def VectorComponent(self, value):
+        self._set_component(self._vector_mode, int(value))
 
     def _targets(self):
         sess = _get_session()
@@ -1715,19 +1753,18 @@ class ColorTransferFunction:
         preset = str(preset_name)
         self._preset = preset
         self._rgb_points = None
-        for nid in self._targets():
+        targets = self._targets()
+        ranges = []
+        for nid in targets:
             sess.set_colormap(nid, preset)
             if rescale_transfer_function:
-                try:
-                    info = _json.loads(sess.data_info_json(nid))
-                    for arr in info.get("point_arrays", []) + info.get("cell_arrays", []):
-                        if arr["name"] == self._array:
-                            lo, hi = arr["range"][0], arr["range"][1]
-                            self._scalar_range = (float(lo), float(hi))
-                            sess.set_scalar_range(nid, lo, hi)
-                            break
-                except Exception:
-                    pass
+                bounds = sess.color_data_range(nid)
+                if bounds is not None:
+                    ranges.append(bounds)
+        if ranges:
+            self._scalar_range = (min(lo for lo, _ in ranges), max(hi for _, hi in ranges))
+            for nid in targets:
+                sess.set_scalar_range(nid, *self._scalar_range)
 
     @property
     def RGBPoints(self):
@@ -1858,6 +1895,7 @@ class ScalarBar:
         object.__setattr__(self, "_ready", False)
         self._ctf = ctf
         self._view = view
+        self._actor_id = ctf._proxy._node_id if ctf._proxy is not None else None
         self.Title = getattr(ctf, "_array", "")
         self.ComponentTitle = ""
         self.Visibility = 1
@@ -1901,6 +1939,8 @@ class ScalarBar:
             title=full_title,
             pos=pos,
             horizontal=horiz,
+            actor_id=self._actor_id,
+            array_name=self._ctf._array or None,
         )
 
     def __repr__(self):
@@ -1908,7 +1948,7 @@ class ScalarBar:
 
 
 def GetScalarBar(ctf, view=None):
-    key = (getattr(ctf, "_array", ""), id(view))
+    key = (ctf, id(view or GetActiveView()))
     if key not in _scalar_bars:
         _scalar_bars[key] = ScalarBar(ctf, view)
     else:

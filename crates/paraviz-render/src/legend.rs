@@ -28,7 +28,7 @@ pub fn composite_viewport_overlays(scene: &RenderScene, rgba: &mut [u8], width: 
     }
 }
 
-/// Finds the first visible scalar-colored actor in `scene` and composites a Scalar Color Bar
+/// Finds the selected visible scalar-colored actor in `scene` and composites a Scalar Color Bar
 /// using [`ScalarBarConfig`] layout settings from `scene.settings.scalar_bar`.
 pub fn composite_scalar_bar(scene: &RenderScene, rgba: &mut [u8], width: u32, height: u32) {
     let Some((default_title, cmap, range)) = active_scalar_bar(scene) else {
@@ -44,18 +44,22 @@ pub fn composite_scalar_bar(scene: &RenderScene, rgba: &mut [u8], width: u32, he
 }
 
 fn active_scalar_bar(scene: &RenderScene) -> Option<(String, ColorMap, (f64, f64))> {
+    let cfg = &scene.settings.scalar_bar;
     for actor in &scene.actors {
-        if !actor.style.visible {
+        if !actor.style.visible || cfg.actor_id.is_some_and(|id| id != actor.id) {
             continue;
         }
-        let (arr_name, comp, is_point) = match &actor.style.color_by {
-            ColorBy::PointScalar { array, component } => (array, *component, true),
-            ColorBy::CellScalar { array, component } => (array, *component, false),
+        let (arr_name, comp) = match &actor.style.color_by {
+            ColorBy::PointScalar { array, component } | ColorBy::CellScalar { array, component } => {
+                (array, *component)
+            }
             ColorBy::Solid(_) => continue,
         };
+        if cfg.array_name.as_ref().is_some_and(|name| name != arr_name) {
+            continue;
+        }
         let range = if actor.style.auto_range {
-            dataset_scalar_range(&actor.dataset, &actor.style, "", None, arr_name, comp, is_point)
-                .unwrap_or(actor.style.scalar_range)
+            color_data_range(&actor.dataset, &actor.style).unwrap_or(actor.style.scalar_range)
         } else {
             actor.style.scalar_range
         };
@@ -66,6 +70,17 @@ fn active_scalar_bar(scene: &RenderScene) -> Option<(String, ColorMap, (f64, f64
         return Some((title, actor.style.colormap.clone(), range));
     }
     None
+}
+
+/// Computes the data range for the actor's current array, association and component.
+pub fn color_data_range(dataset: &DataSet, style: &ActorStyle) -> Option<(f64, f64)> {
+    let (array, component, is_point) = match &style.color_by {
+        ColorBy::PointScalar { array, component } => (array, *component, true),
+        ColorBy::CellScalar { array, component } => (array, *component, false),
+        ColorBy::Solid(_) => return None,
+    };
+    dataset_scalar_range(dataset, style, "", None, array, component, is_point)
+        .filter(|(min, max)| min.is_finite() && max.is_finite())
 }
 
 fn dataset_scalar_range(

@@ -712,3 +712,67 @@ def test_display_properties_color_by_method_and_component():
     assert display._style()["color_by"]["PointScalar"]["component"] is None
     display.ColorBy(None)
     assert "Solid" in display._style()["color_by"]
+
+
+def test_color_scaling_uses_selected_vector_component():
+    sphere = Sphere()
+    display = Show(sphere)
+    display.ColorBy(("POINTS", "Normals", "Z"))
+    display.RescaleTransferFunctionToDataRange()
+    assert display._style()["scalar_range"] == pytest.approx([-1.0, 1.0])
+
+    lut = GetColorTransferFunction("Normals")
+    lut.VectorMode = "Component"
+    lut.VectorComponent = 2
+    display.ColorArrayName = ["POINTS", "Normals"]
+    lut.ApplyPreset("Inferno (matplotlib)", True)
+    assert display._style()["color_by"]["PointScalar"]["component"] == 2
+    assert display._style()["scalar_range"] == pytest.approx([-1.0, 1.0])
+    Hide(sphere)
+    display.ColorBy(("POINTS", "Normals", "Z"))
+    display.RescaleTransferFunctionToDataRange()
+    assert not display.Visibility
+
+
+def test_screenshot_scalar_bar_uses_requested_representation(tmp_path):
+    other = Sphere(Center=[10.0, 0.0, 0.0])
+    other_display = Show(other)
+    other_display.ColorBy(("POINTS", "Normals", "Z"))
+    other_display.RescaleTransferFunctionToDataRange(custom_range=[0, 0.00124])
+
+    sphere = Sphere()
+    display = Show(sphere)
+    display.ColorBy(("POINTS", "Normals", "Z"))
+    display.RescaleTransferFunctionToDataRange(custom_range=[0, 1.7])
+    view = GetRenderView()
+    view.Set(
+        ViewSize=[480, 360],
+        CameraPosition=[0.0, 0.0, 4.0],
+        CameraFocalPoint=[0.0, 0.0, 0.0],
+        OrientationAxesVisibility=0,
+    )
+    display.SetScalarBarVisibility(view, True)
+
+    path = tmp_path / "legend.png"
+    SaveScreenshot(path, view)
+    with_other = path.read_bytes()
+    Hide(other, view)
+    SaveScreenshot(path, view)
+    assert path.read_bytes() == with_other
+
+
+def test_screenshot_background_palette_is_temporary(tmp_path):
+    view = GetRenderView()
+    view.Set(ViewSize=[96, 64], OrientationAxesVisibility=0)
+    path = tmp_path / "background.png"
+    SaveScreenshot(path, view)
+    default = path.read_bytes()
+
+    SaveScreenshot(path, view, OverrideColorPalette="WhiteBackground")
+    white = path.read_bytes()
+    assert white != default
+    SaveScreenshot(path, view)
+    assert path.read_bytes() == default
+    view.Background = [1.0, 1.0, 1.0]
+    SaveScreenshot(path, view)
+    assert path.read_bytes() == white

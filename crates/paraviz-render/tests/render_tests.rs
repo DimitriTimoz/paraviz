@@ -845,6 +845,7 @@ fn viewport_overlays_scalar_bar_time_and_annotations() {
         num_labels: 5,
         font_scale: 1.0,
         horizontal: true,
+        ..Default::default()
     };
     scene.settings.show_time_annotation = true;
     scene.settings.time_label = Some("0.25 s".into());
@@ -881,6 +882,7 @@ fn viewport_overlays_scalar_bar_time_and_annotations() {
         num_labels: 7,
         font_scale: 1.0,
         horizontal: false,
+        ..Default::default()
     };
     composite_viewport_overlays(&scene, &mut canvas, w, h);
     let bottom_right_lit = region_non_bg_count(&canvas, w, 320..475, 120..315, [0, 0, 0]);

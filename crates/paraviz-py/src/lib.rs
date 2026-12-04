@@ -496,7 +496,10 @@ impl PySession {
         let repr = parse_representation(repr).ok_or_else(|| {
             PyRuntimeError::new_err(format!("unknown representation '{repr}'"))
         })?;
-        self.inner.show(NodeId(id)).representation(repr);
+        self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .representation(repr);
         Ok(())
     }
 
@@ -504,7 +507,10 @@ impl PySession {
         let preset = parse_colormap(preset).ok_or_else(|| {
             PyRuntimeError::new_err(format!("unknown colormap '{preset}'"))
         })?;
-        self.inner.show(NodeId(id)).colormap(preset);
+        self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .colormap(preset);
         Ok(())
     }
 
@@ -537,7 +543,10 @@ impl PySession {
         let mut map = ColorMap::from_preset(ColorMapPreset::CoolToWarm);
         map.name = "Custom".to_string();
         map.stops = stops;
-        let handle = self.inner.show(NodeId(id)).custom_colormap(map);
+        let handle = self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .custom_colormap(map);
         if data_space {
             handle.scalar_range(t_min, t_max);
         }
@@ -551,71 +560,103 @@ impl PySession {
         assoc: &str,
         array: &str,
         component: Option<usize>,
-    ) {
-        let h = self.inner.show(NodeId(id));
-        match parse_association(assoc) {
-            AttributeAssociation::Cell => {
-                if let Some(c) = component {
-                    // no cell-component handle on DisplayHandle; fall back to the array
-                    let _ = c;
-                    h.color_by_cell(array);
-                } else {
-                    h.color_by_cell(array);
-                }
-            }
-            _ => match component {
-                Some(c) => {
-                    h.color_by_point_component(array, c);
-                }
-                None => {
-                    h.color_by_point(array);
-                }
-            },
-        }
+    ) -> PyResult<()> {
+        let h = self.inner.display(NodeId(id)).map_err(to_py_err)?;
+        match (parse_association(assoc), component) {
+            (AttributeAssociation::Cell, Some(c)) => h.color_by_cell_component(array, c),
+            (AttributeAssociation::Cell, None) => h.color_by_cell(array),
+            (_, Some(c)) => h.color_by_point_component(array, c),
+            (_, None) => h.color_by_point(array),
+        };
+        Ok(())
     }
 
-    fn set_solid_color(&mut self, id: u64, rgba: Vec<f64>) {
+    fn color_data_range(&mut self, id: u64, py: Python<'_>) -> PyResult<Option<(f64, f64)>> {
+        py.detach(|| {
+            let id = NodeId(id);
+            let dataset = self.inner.evaluate(id)?;
+            let style = &self.inner.node(id)?.style;
+            Ok::<_, paraviz::session::SessionError>(
+                paraviz::render::legend::color_data_range(&dataset, style),
+            )
+        })
+        .map_err(to_py_err)
+    }
+
+    fn set_solid_color(&mut self, id: u64, rgba: Vec<f64>) -> PyResult<()> {
         let rgba = [
             rgba.first().copied().unwrap_or(1.0) as f32,
             rgba.get(1).copied().unwrap_or(1.0) as f32,
             rgba.get(2).copied().unwrap_or(1.0) as f32,
             rgba.get(3).copied().unwrap_or(1.0) as f32,
         ];
-        self.inner.show(NodeId(id)).solid_color(rgba);
+        self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .solid_color(rgba);
+        Ok(())
     }
 
-    fn set_opacity(&mut self, id: u64, opacity: f64) {
-        self.inner.show(NodeId(id)).opacity(opacity as f32);
+    fn set_opacity(&mut self, id: u64, opacity: f64) -> PyResult<()> {
+        self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .opacity(opacity as f32);
+        Ok(())
     }
 
-    fn set_line_width(&mut self, id: u64, width: f64) {
-        self.inner.show(NodeId(id)).line_width(width as f32);
+    fn set_line_width(&mut self, id: u64, width: f64) -> PyResult<()> {
+        self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .line_width(width as f32);
+        Ok(())
     }
 
-    fn set_point_size(&mut self, id: u64, size: f64) {
-        self.inner.show(NodeId(id)).point_size(size as f32);
+    fn set_point_size(&mut self, id: u64, size: f64) -> PyResult<()> {
+        self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .point_size(size as f32);
+        Ok(())
     }
 
-    fn set_edge_color(&mut self, id: u64, rgba: Vec<f64>) {
+    fn set_edge_color(&mut self, id: u64, rgba: Vec<f64>) -> PyResult<()> {
         let rgba = [
             rgba.first().copied().unwrap_or(0.0) as f32,
             rgba.get(1).copied().unwrap_or(0.0) as f32,
             rgba.get(2).copied().unwrap_or(0.0) as f32,
             rgba.get(3).copied().unwrap_or(1.0) as f32,
         ];
-        self.inner.show(NodeId(id)).edge_color(rgba);
+        self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .edge_color(rgba);
+        Ok(())
     }
 
-    fn set_edge_width(&mut self, id: u64, width: f64) {
-        self.inner.show(NodeId(id)).edge_width(width as f32);
+    fn set_edge_width(&mut self, id: u64, width: f64) -> PyResult<()> {
+        self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .edge_width(width as f32);
+        Ok(())
     }
 
-    fn set_scalar_range(&mut self, id: u64, min: f64, max: f64) {
-        self.inner.show(NodeId(id)).scalar_range(min, max);
+    fn set_scalar_range(&mut self, id: u64, min: f64, max: f64) -> PyResult<()> {
+        self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .scalar_range(min, max);
+        Ok(())
     }
 
-    fn set_auto_range(&mut self, id: u64, enabled: bool) {
-        self.inner.show(NodeId(id)).auto_range(enabled);
+    fn set_auto_range(&mut self, id: u64, enabled: bool) -> PyResult<()> {
+        self.inner
+            .display(NodeId(id))
+            .map_err(to_py_err)?
+            .auto_range(enabled);
+        Ok(())
     }
 
     /// Serializes the node's `ActorStyle` as JSON (for `GetDisplayProperties` reads).
@@ -628,9 +669,26 @@ impl PySession {
     // Rendering
     // ------------------------------------------------------------------
 
-    fn render_png(&mut self, path: &str, width: u32, height: u32, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| self.inner.render_png(path, width, height))
-            .map_err(to_py_err)
+    #[pyo3(signature = (path, width, height, background=None))]
+    fn render_png(
+        &mut self,
+        path: &str,
+        width: u32,
+        height: u32,
+        background: Option<[f32; 3]>,
+        py: Python<'_>,
+    ) -> PyResult<()> {
+        py.detach(|| {
+            let previous = (self.inner.settings.bg_top, self.inner.settings.bg_bottom);
+            if let Some(rgb) = background {
+                self.inner.settings.bg_top = rgb;
+                self.inner.settings.bg_bottom = rgb;
+            }
+            let result = self.inner.render_png(path, width, height);
+            (self.inner.settings.bg_top, self.inner.settings.bg_bottom) = previous;
+            result
+        })
+        .map_err(to_py_err)
     }
 
     /// Renders headlessly and returns the RGBA pixels as `bytes`.
@@ -684,15 +742,19 @@ impl PySession {
         self.inner.settings.lighting_enabled = enabled;
     }
 
-    #[pyo3(signature = (visible, title=None, pos=None, horizontal=None))]
+    #[pyo3(signature = (visible, title=None, pos=None, horizontal=None, actor_id=None, array_name=None))]
     fn set_scalar_bar(
         &mut self,
         visible: bool,
         title: Option<String>,
         pos: Option<[f32; 2]>,
         horizontal: Option<bool>,
+        actor_id: Option<u64>,
+        array_name: Option<String>,
     ) {
         self.inner.settings.show_scalar_bar = visible;
+        self.inner.settings.scalar_bar.actor_id = actor_id;
+        self.inner.settings.scalar_bar.array_name = array_name;
         if let Some(t) = title {
             self.inner.settings.scalar_bar.custom_title =
                 if t.trim().is_empty() { None } else { Some(t) };

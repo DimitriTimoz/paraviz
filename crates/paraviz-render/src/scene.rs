@@ -190,6 +190,12 @@ impl SceneActor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScalarBarConfig {
+    /// Optional actor selected for a scripted capture.
+    #[serde(skip)]
+    pub actor_id: Option<u64>,
+    /// Optional scalar array selected for a scripted capture.
+    #[serde(skip)]
+    pub array_name: Option<String>,
     /// Normalized top-left position `[0.0..=1.0]` in the viewport (`None` defaults to bottom-right).
     pub pos: Option<[f32; 2]>,
     /// Logical card size `[width, height]` at 720p reference resolution.
@@ -207,6 +213,8 @@ pub struct ScalarBarConfig {
 impl Default for ScalarBarConfig {
     fn default() -> Self {
         Self {
+            actor_id: None,
+            array_name: None,
             pos: None,
             size: [160.0, 220.0],
             custom_title: None,
