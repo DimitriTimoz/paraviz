@@ -1119,8 +1119,27 @@ impl TetAccel {
         }
 
         let extent = (bmax - bmin).max(Vec3::splat(1e-5));
-        let n_per_axis = ((tets.len() as f32).cbrt().ceil() as usize).clamp(4, 32);
-        let dims = [n_per_axis, n_per_axis, n_per_axis];
+        let target_buckets = (tets.len() / 8).clamp(64, 65_536) as f64;
+        let vol = (extent.x as f64) * (extent.y as f64) * (extent.z as f64);
+        let cell_h = (vol / target_buckets).cbrt().max(1e-6);
+        let mut dims = [
+            ((extent.x as f64 / cell_h).round() as usize).clamp(4, 128),
+            ((extent.y as f64 / cell_h).round() as usize).clamp(4, 128),
+            ((extent.z as f64 / cell_h).round() as usize).clamp(4, 128),
+        ];
+        while dims[0] * dims[1] * dims[2] > 65_536 {
+            let max_ax = if dims[0] >= dims[1] && dims[0] >= dims[2] {
+                0
+            } else if dims[1] >= dims[2] {
+                1
+            } else {
+                2
+            };
+            if dims[max_ax] <= 4 {
+                break;
+            }
+            dims[max_ax] = (dims[max_ax] * 3 / 4).max(4);
+        }
         let inv_cell_size = Vec3::new(
             dims[0] as f32 / extent.x,
             dims[1] as f32 / extent.y,
